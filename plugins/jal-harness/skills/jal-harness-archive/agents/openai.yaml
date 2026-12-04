@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Archive"
+  short_description: "검증된 작업을 기본 브랜치에 통합하고 지식과 근거를 보존합니다"
+  default_prompt: "$jal-harness-archive 이 프로젝트의 등록된 작업을 아카이빙 해 주세요."

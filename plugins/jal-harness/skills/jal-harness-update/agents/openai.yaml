@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Update"
+  short_description: "Preview and update JalHarness plugin assets"
+  default_prompt: "Use $jal-harness-update to preview this repository's asset upgrade."

@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="ko"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JalHarness · 목표 워크스페이스</title><link rel="stylesheet" href="/dashboard.css">
+<script defer src="/dashboard.js"></script></head>
+<body><header><div><strong><b>⌁</b> JalHarness</strong><div class="buttons"><label>프로젝트 <select id="project"></select></label><label>목표 <select id="goal"></select></label></div></div></header>
+<main><p id="connection" role="status">프로젝트 조회 중</p>
+<div id="workspace" hidden>
+<section class="hero"><div><span class="tag" id="goalTag"></span><h1 id="title"></h1><details id="request"><summary>요청 원문</summary><p id="original"></p></details><p id="elapsed"></p><p id="target"></p></div>
+<svg viewBox="0 0 330 105" aria-hidden="true"><g fill="none" stroke-width="3"><path stroke="#a2c4aa" d="M14 23H314"/><path stroke="#adf584" d="M48 23Q60 23 70 44T90 65H237Q251 65 264 44T282 23"/><path stroke="#81c6b1" d="M104 65Q116 65 127 80T148 95H180Q192 95 201 80T220 65"/></g><g fill="#c4fa9a"><circle cx="48" cy="23" r="5"/><circle cx="104" cy="65" r="5"/><circle cx="180" cy="95" r="5"/><circle cx="220" cy="65" r="5"/><circle cx="282" cy="23" r="5"/></g></svg></section>
+<section class="card timeline"><div class="spread"><div><small id="mode"></small><div id="stage"></div></div><div class="buttons"><button id="live">실시간 복귀</button><button id="play">자동 재생</button><label>재생 속도 <select id="speed"><option value="auto">자동</option><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select></label><button id="prev">이전</button><button class="accent" id="next">다음 사건</button></div></div><input id="time" type="range" min="1" aria-label="사건 시점"><div class="axis"><span>첫 사건</span><span id="end"></span></div></section>
+<section class="map-card"><div class="spread map-title"><div><small id="team"></small><h2>워커 배치 지도</h2></div><span class="key">● 워커 한 명　◎ 작업 중심</span></div><div class="board" id="board"></div><div class="map-foot"><b>워커 이동 기록</b><label>워커 선택 <select id="picker"></select></label></div><div class="agent-detail" id="trail"></div></section>
+<div class="stats" id="stats"></div><section id="noteList" class="card" aria-label="작업 노트 목록" hidden></section>
+<section class="card" id="knowledge" hidden><h2>재사용 지식 후보</h2><div id="candidates"></div></section>
+<div class="cols"><section class="card"><div><h2>목표 완료 기준</h2><div id="criteria"></div></div><div><h2>대기 현황</h2><p id="queue"></p><div class="line"><b>활동 추이</b><small>누적 건수</small></div><svg id="chart" viewBox="0 0 400 100" aria-label="PR 및 노트 누적 추이"></svg><small>━ PR 병합　┄ 작업 노트</small><p id="evidence" aria-live="polite"></p></div></section></div>
+<section class="card notes"><div class="spread"><h2>활동 기록</h2><select id="filter" aria-label="활동 종류"></select></div><div id="feed"></div></section></div></main></body></html>

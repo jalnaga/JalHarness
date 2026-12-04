@@ -1,0 +1,8 @@
+# JalHarness project-local submissions
+/.jal-harness/submissions/
+/.jal-harness/submission-archive/
+/.jal-harness/submission-policy.json
+/.jal-harness/submission-discovery.json
+/.ai_planning/knowledge/outbox/*
+!/.ai_planning/knowledge/outbox/.gitkeep
+# End JalHarness project-local submissions

@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Link Central"
+  short_description: "Connect an existing project clone to central"
+  default_prompt: "Use $jal-harness-link-central to connect this clone to its central repository."

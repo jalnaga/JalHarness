@@ -1,0 +1,20 @@
+{
+  "name": "jal-harness",
+  "interface": {
+    "displayName": "JalHarness"
+  },
+  "plugins": [
+    {
+      "name": "jal-harness",
+      "source": {
+        "source": "local",
+        "path": "./plugins/jal-harness"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

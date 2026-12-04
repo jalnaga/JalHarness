@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Run"
+  short_description: "Run a project task through goal.run and verify the result"
+  default_prompt: "Use $jal-harness-run to complete this project task and verify the deliverable."

@@ -1,0 +1,342 @@
+"""배정, 인계, 메시지와 판단 큐의 도메인 전이."""
+from datetime import datetime, timezone
+import os
+from pathlib import PureWindowsPath
+from uuid import uuid4
+
+from .plan import GoalError, fields, integer, scope, text
+
+
+ASSIGNMENT = "task_id worker_id role scope base_sha prior_evidence completion".split()
+TOKEN = ("attempt_id", "generation")
+LEAD = "lead_generation"
+TERMINAL_HOST = ("completed", "failed")
+OPERATIONS = {
+    "task.claim": [*ASSIGNMENT, LEAD, "expected_generation"],
+    "task.handoff": [*ASSIGNMENT, LEAD, "expected_generation", "reason"],
+    "worker.launch": [*TOKEN, LEAD, "launch_key"],
+    "worker.reconcile": [*TOKEN, LEAD, "launch_key"],
+    "worker.report": [*TOKEN, "task_id", "outcome", "evidence_ref"],
+    "note.publish": [*TOKEN, "recipients", "body", "evidence_ref"],
+    "note.read": [*TOKEN, "task_id", "note_id"],
+    "note.respond": [*TOKEN, "task_id", "note_id", "body", "evidence_ref"],
+    "decision.request": [*TOKEN, "task_id", "body", "evidence_ref"],
+    "decision.resolve": [LEAD, "decision_id", "body", "evidence_ref"],
+    "lead.transfer": ["expected_generation", "new_lead"],
+}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def validate(operation, request):
+    required = ["goal_id", "actor", "operation_id", *OPERATIONS[operation]]
+    fields(request, required, ("context",) if operation == "task.claim" else ())
+    if "context" in request:
+        context = request["context"]
+        fields(context, ("request", "requested", "model_reason", "inputs", "notes", "name", "verification",
+                         "deliverable", "pr_unit", "recipients", "sharing_rule", "resource_limits"), ("knowledge",))
+        for key in ("request", "model_reason", "name", "verification", "deliverable", "sharing_rule"):
+            text(context[key])
+        if not isinstance(context["inputs"], dict) or not isinstance(context["notes"], list):
+            raise GoalError("invalid_assignment_context")
+        fields(context["requested"], (), ("model", "effort"))
+        for value in context["requested"].values():
+            text(value)
+        scope(context["recipients"])
+        if not isinstance(context["resource_limits"], list):
+            raise GoalError("invalid_assignment_context")
+    for key in required:
+        value = request[key]
+        if key in ("expected_generation", "generation", LEAD):
+            integer(value, 0 if key == "expected_generation" else 1)
+        elif key in ("scope", "prior_evidence", "recipients"):
+            scope(value)
+        else:
+            text(value)
+
+
+def path_parts(path):
+    parts = PureWindowsPath(path)
+    if parts.anchor or ".." in parts.parts or ":" in path or "\x00" in path:
+        raise GoalError("invalid_scope")
+    if os.name == "nt" and any(p.endswith((".", " ")) or os.path.isreserved(p)
+                               for p in parts.parts):
+        raise GoalError("invalid_scope")
+    return tuple(os.path.normcase(p) for p in parts.parts)
+
+
+def contains(parent, child):
+    return child[:len(parent)] == parent
+
+
+def overlaps(left, right):
+    for a in map(path_parts, left):
+        for b in map(path_parts, right):
+            if contains(a, b) or contains(b, a):
+                return True
+    return False
+
+
+def within(paths, roots):
+    return all(any(contains(path_parts(root), path_parts(path)) for root in roots) for path in paths)
+
+
+def find(rows, key, value):
+    for row in rows:
+        if row[key] == value:
+            return row
+    raise GoalError("unknown_" + key)
+
+
+def initialize(state, owner):
+    state.setdefault("owner", owner)
+    state.setdefault("lead", "lead")
+    state.setdefault(LEAD, 1)
+    for key in ("attempts", "notes", "decisions"):
+        state.setdefault(key, [])
+
+
+def require_lead(state, req):
+    if req["actor"] != state["lead"] or req.get(LEAD, 1) != state[LEAD]:
+        raise GoalError("lead_conflict")
+
+
+def attempt_for(state, req, *, worker=False, active=True):
+    attempt = find(state["attempts"], "attempt_id", req["attempt_id"])
+    if attempt["generation"] != req["generation"] or req.get("task_id", attempt["task_id"]) != attempt["task_id"]:
+        raise GoalError("generation_conflict")
+    if worker and attempt["worker_id"] != req["actor"]:
+        raise GoalError("worker_conflict")
+    if active and attempt["status"] != "assigned":
+        raise GoalError("inactive_attempt")
+    return attempt
+
+
+def latest(state):
+    return {a["task_id"]: a for a in state["attempts"]}
+
+
+def pending_notes(state, task_id):
+    return [n for n in state["notes"] if any(
+        r["status"] != "resolved" and r["task_id"] == task_id for r in n["recipients"])]
+
+
+def needs_recheck(state, attempt, current):
+    if attempt.get("status") != "completed" or attempt["scope"] or "context" not in attempt:
+        return False
+    initial = {n["note_id"] for n in attempt["context"]["notes"]}
+    if any(n["note_id"] not in initial for n in pending_notes(state, attempt["task_id"])):
+        return True
+    inputs = attempt["context"]["inputs"]
+    return any(e["successor"] == attempt["task_id"] and
+               current.get(e["predecessor"], {}).get("host_receipt", {}).get("output") != inputs.get(e["predecessor"])
+               for e in state["dependencies"])
+
+
+def external_pending(attempt):
+    return "launch_key" in attempt and attempt["launch_status"] not in TERMINAL_HOST
+
+
+def holds_resources(attempt):
+    return external_pending(attempt) or (attempt["status"] == "assigned"
+                                         and attempt["launch_status"] == "not_started")
+
+
+def retire_cancelled(state):
+    planned = {task["task_id"] for task in state["tasks"] if task["status"] != "cancelled"}
+    for attempt in state.get("attempts", []):
+        if attempt["task_id"] not in planned and attempt["status"] == "assigned":
+            attempt["status"] = "cancelled"
+
+
+def require_available(state, req, project_attempts, replacing=None):
+    for attempt in state["attempts"]:
+        if attempt["task_id"] == req["task_id"] and external_pending(attempt):
+            raise GoalError("task_unconfirmed")
+    for attempt in project_attempts:
+        if attempt["attempt_id"] != replacing and holds_resources(attempt):
+            if attempt["worker_id"] == req["worker_id"] or overlaps(attempt["scope"], req["scope"]):
+                raise GoalError("ownership_conflict")
+
+
+def reached(state, dep):
+    # 작업 범위를 검증한 최초 병합의 영수증과 해당 결과 SHA의 도달만 인정한다.
+    # 목표 브랜치 전체를 승격한 PR의 요청자는 개별 작업의 기여 근거가 아니다.
+    return any(c["target_ref"] == state["target_ref"] and c["task_id"] == dep["predecessor"]
+               and c.get("merge_sha") and c.get("host_receipt", {}).get("merge_sha") == c["merge_sha"]
+               and dep["required_ref"] in c.get("reached", [])
+               for c in state.get("changes", []))
+
+
+def plan_block(state, task, current):
+    if task["status"] == "cancelled":
+        return "cancelled"
+    for dep in state["dependencies"]:
+        if dep["successor"] == task["task_id"]:
+            predecessor = dep["predecessor"]
+            before = find(state["tasks"], "task_id", predecessor)
+            complete = current.get(predecessor, {}).get("status") == "completed"
+            if "required_ref" in dep:
+                complete = reached(state, dep)
+            if before["status"] == "cancelled" or not complete or (
+                    "run_request" in state and pending_notes(state, predecessor)):
+                return "dependency:" + predecessor
+    return None
+
+
+def assign(state, op, req, project_attempts):
+    require_lead(state, req)
+    task = find(state["tasks"], "task_id", req["task_id"])
+    current = latest(state)
+    old = current.get(req["task_id"], {})
+    if req["expected_generation"] != old.get("generation", 0):
+        raise GoalError("generation_conflict")
+    if op == "task.handoff":
+        if old.get("status") != "assigned":
+            raise GoalError("inactive_attempt")
+    elif old.get("status") in ("assigned", "completed") and not (
+            "run_request" in state and needs_recheck(state, old, current)):
+        raise GoalError("task_unavailable")
+    if plan_block(state, task, current):
+        raise GoalError("task_blocked")
+    if not within(req["scope"], task["scope"]) or not within(req["scope"], state["scope"]):
+        raise GoalError("scope_conflict")
+    if not req["scope"] and task["scope"] and req["role"] != "research":
+        raise GoalError("scope_conflict")
+    limits = req.get("context", {}).get("resource_limits", [])
+    if limits:
+        for limit in limits:
+            integer(limit)
+        project_attempts = list(project_attempts)
+        if sum(holds_resources(a) for a in project_attempts) >= min(limits):
+            raise GoalError("resource_limit")
+    require_available(state, req, project_attempts, old.get("attempt_id"))
+    if old.get("status") == "assigned":
+        old.update(status="superseded", ended_at=now())
+    attempt = {key: req[key] for key in ASSIGNMENT}
+    attempt.update(attempt_id=str(uuid4()), generation=req["expected_generation"] + 1,
+                   status="assigned", launch_status="not_started", assigned_at=now())
+    if "context" in req:
+        context = req["context"]
+        attempt.update(context=context, requested=context["requested"], confirmed=None,
+                       model_reason=context["model_reason"])
+    state["attempts"].append(attempt)
+    return {key: attempt[key] for key in ("attempt_id", "generation")}
+
+
+def mutate(state, op, req, project_attempts):
+    if op in ("task.claim", "task.handoff"):
+        return assign(state, op, req, project_attempts)
+    if op == "lead.transfer":
+        if req["actor"] != state["owner"] or req["expected_generation"] != state[LEAD]:
+            raise GoalError("lead_conflict")
+        state.update(lead=req["new_lead"], lead_generation=state[LEAD] + 1)
+        return {LEAD: state[LEAD]}
+    if op == "decision.resolve":
+        require_lead(state, req)
+        decision = find(state["decisions"], "decision_id", req["decision_id"])
+        if decision["status"] != "pending":
+            raise GoalError("decision_resolved")
+        decision.update(status="resolved", response=req["body"], resolved_by=req["actor"],
+                        response_evidence_ref=req["evidence_ref"], resolved_at=now())
+        return {}
+    attempt = attempt_for(state, req, worker=True, active=op != "worker.report")
+    if op == "worker.report":
+        if "report" in attempt or req["outcome"] not in ("completed", "failed", "blocked"):
+            raise GoalError("invalid_report")
+        attempt["report"] = {k: req[k] for k in ("outcome", "evidence_ref", "actor")}
+        if attempt["status"] == "assigned":
+            attempt.update(status=req["outcome"], ended_at=now())
+        return {}
+    common = {k: req[k] for k in ("actor", "attempt_id", "generation")}
+    if op == "decision.request":
+        identifier = str(uuid4())
+        state["decisions"].append(dict(common, decision_id=identifier, status="pending",
+                                       requested_at=now(), task_id=attempt["task_id"],
+                                       body=req["body"], evidence_ref=req["evidence_ref"]))
+        return {"decision_id": identifier}
+    if op == "note.publish":
+        ids = req["recipients"]
+        if not ids or len(ids) != len(set(ids)):
+            raise GoalError("invalid_recipients")
+        for recipient in ids:
+            find(state["tasks"], "task_id", recipient)
+        identifier = str(uuid4())
+        state["notes"].append(dict(common, note_id=identifier, task_id=attempt["task_id"],
+                                   body=req["body"], evidence_ref=req["evidence_ref"],
+                                   recipients=[dict(task_id=i, status="delivered") for i in ids]))
+        return {"note_id": identifier}
+    note = find(state["notes"], "note_id", req["note_id"])
+    recipient = find(note["recipients"], "task_id", req["task_id"])
+    if op == "note.read" and recipient["status"] == "delivered":
+        recipient.update(common, status="read", read_at=now())
+    elif op == "note.respond" and recipient["status"] == "read":
+        recipient.update(common, status="resolved", body=req["body"], evidence_ref=req["evidence_ref"])
+    else:
+        raise GoalError("invalid_note_transition")
+    return {}
+
+
+def resume(state, page, project_attempts, pending_changes):
+    closed = state.get("status") == "closed"
+    current = latest(state)
+    ready, waiting = [], []
+    active = [a for a in project_attempts if holds_resources(a)]
+    current_time = datetime.now(timezone.utc)
+    retained = set()
+    unconfirmed = []
+    for attempt in state["attempts"]:
+        if external_pending(attempt):
+            retained.add(attempt["task_id"])
+            if attempt["launch_status"] != "running":
+                unconfirmed.append(attempt["attempt_id"])
+            since = attempt["assigned_at"]
+            waiting.append(dict(task_id=attempt["task_id"], attempt_id=attempt["attempt_id"],
+                                generation=attempt["generation"], launch_key=attempt["launch_key"],
+                                reason="host_" + attempt["launch_status"], next_action="worker.reconcile",
+                                waiting_since=since,
+                                wait_seconds=(current_time - datetime.fromisoformat(since)).total_seconds()))
+    planned_tasks = [] if closed else state["tasks"]
+    for task in planned_tasks:
+        key = task["task_id"]
+        attempt = current.get(key, {})
+        reason = plan_block(state, task, current)
+        since = state.get("task_planned_at", {}).get(key)
+        if key in retained or reason == "cancelled" or attempt.get("status") == "completed":
+            continue
+        if attempt.get("status") == "assigned":
+            reason = attempt["status"]
+            since = attempt["assigned_at"]
+        if not reason and not within(task["scope"], state["scope"]):
+            reason = "outside_goal_scope"
+        if not reason:
+            blockers = [a["assigned_at"] for a in active if overlaps(a["scope"], task["scope"])]
+            if blockers:
+                reason = "scope_conflict"
+                since = max(since or "", min(blockers))
+        if reason:
+            seconds = (current_time - datetime.fromisoformat(since)).total_seconds() if since else None
+            waiting.append(dict(task_id=key, reason=reason, waiting_since=since, wait_seconds=seconds))
+        else:
+            ready.append(key)
+    pending = [dict(d, wait_seconds=(current_time - datetime.fromisoformat(d["requested_at"])).total_seconds())
+               for d in state["decisions"] if d["status"] == "pending"]
+    checks = []
+    for run in state.get("check_runs", []):
+        definition = state.get("check_definitions", {}).get(run["criterion_id"], {})
+        if closed or definition.get("definition_id") != run["definition_id"]:
+            continue
+        if run["status"] in ("waiting_user", "waiting_environment"):
+            row = {key: run[key] for key in ("run_id", "criterion_id", "task_id", "target_sha",
+                                             "status", "wait_reason") if key in run}
+            if run["status"] == "waiting_user":
+                row.update(reviewer=run["reviewer"], next_action="check.report")
+            else:
+                row["next_action"] = "check.reserve"
+            checks.append(row)
+    return dict(page, goal_id=state["goal_id"], cursor=state["cursor"], lead=state["lead"],
+                lead_generation=state[LEAD], ready_tasks=ready, waiting_tasks=waiting,
+                pending_decisions=pending, unconfirmed_attempts=unconfirmed, pending_checks=checks,
+                pending_changes=pending_changes)

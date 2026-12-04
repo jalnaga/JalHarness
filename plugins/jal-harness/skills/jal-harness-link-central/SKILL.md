@@ -1,0 +1,15 @@
+---
+name: jal-harness-link-central
+description: Connect an existing Git project or reconnect a JalHarness project clone to a central guidance repository. Use for an explicit project-link request, not for new project creation or ordinary coding.
+---
+
+# JalHarness Link Central
+
+1. Resolve the plugin root two directories above this file. Inspect the existing project's Git root, `AGENTS.md`, `CLAUDE.md`, optional JalHarness manifest, current connection, and the specified central repository.
+2. For an initialized project, verify the central and project IDs agree. For a plain Git repository, select its project ID and domains. The preview appends the central adapter to an existing `AGENTS.md` while preserving local instructions; an incompatible `CLAUDE.md` or managed-file collision blocks the operation.
+3. `python3 <plugin-root>/scripts/project-workflow.py link <project-path> --central <central-path-or-url> [--central-remote <url>] [--id <project-id>] [--domain <domain>]`으로 미리 본다. URL은 홈 캐시를 연결 대상으로 삼고, `--central <central-path> --central-remote <url>`은 지정 중앙 사본을 사용한다. 로컬 중앙의 유효한 origin을 자동 기록하는 호환 동작도 유지한다. 원격 ID 확인과 필요한 자료 조회는 종료 시 정리되는 임시 clone에서 수행하며 승인 전 프로젝트·중앙·홈 캐시를 변경하지 않는다. 지정 사본과 원격 ID가 다르면 중단한다. 연결 목적지·변경 파일·`AGENTS.md` 병합·snapshot·`.gitattributes` 변경과 `PLAN_SHA256`을 검토한다.
+   원격 연결은 기존 프로젝트 재연결과 새 adopt 모두 `central_remote`·중앙 ID를 기록하며 중앙 등록부 바이트를 유지한다. `--relocate`를 주어도 원격 등록부에 현재 로컬 경로를 기록하지 않는다. 원격 없는 로컬 link는 등록·재배치를 유지한다. 두 번째 클론은 기존 등록 경로를 유지하고 `--relocate` 또는 등록 위치 부재일 때 현재 위치로 갱신한다. 상대 경로를 만들 수 없는 다른 드라이브에서는 쓰기 전에 원격 연결 방법을 안내한다.
+4. Apply the same command with `--apply --expect-plan <PLAN_SHA256>` within the approved scope. 승인 해시는 실제 목적지·중앙 식별·사용할 자료의 바이트를 포함하며 검증 후에만 필요한 캐시를 설치한다. When rules were added, tracked files they cover that differ only by CRLF are restored from the index; files with real changes are reported as `[확인]` and left untouched. Run `<plugin-root>/scripts/doctor.sh <project-path>` afterward.
+5. If the user also wants the project's offline guidance snapshot refreshed, preview `project-workflow.py refresh <project-path>` separately and apply it within the approved file scope.
+
+A project cloned without its central repository resolves the recorded `central_remote` through the home cache (cloning when missing unless `--no-clone`), otherwise it uses its verified snapshot with `remote_error`. At coordinator start the resolver CLI fetches only the managed home cache and fast-forwards it when it has an upstream, a clean tree, no divergence and the same central id; on failure it keeps reading the existing cache and reports `refresh.error`. Pass `--no-fetch` or set `JAL_HARNESS_NO_FETCH=1` to skip all network calls. A user central checkout (connection file or `repos/` placement) is never refreshed automatically: use `project-workflow.py sync <project-or-central>` (preview, then `--apply --expect-plan`); it only fast-forwards a clean checkout, reports divergence or local changes and refuses while the refresh lock is held. Snapshot refresh stays a separate approval. Linking does not create a remote or push either repository.

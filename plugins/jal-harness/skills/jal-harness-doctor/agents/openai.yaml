@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Doctor"
+  short_description: "Check central and project repositories read-only"
+  default_prompt: "Use $jal-harness-doctor to check this JalHarness repository."

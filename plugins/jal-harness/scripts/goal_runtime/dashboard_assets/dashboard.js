@@ -1,0 +1,438 @@
+"use strict";
+const el = id => document.getElementById(id);
+const labels = {
+  research:"단위 변환 조사", export:"내보내기 구현", import:"가져오기 구현", idle:"배정 대기",
+  license_wait:"라이선스 대기", verification:"검증 실행", assigned:"배정 · 시작 전",
+  unknown:"호스트 연락 두절", unconfirmed:"호스트 확인 대기", host_completed:"호스트 종료",
+  host_failed:"호스트 실패", cancelled:"배정 취소", superseded:"인계 완료", failed:"실패 보고",
+  completed:"완료 보고", blocked:"차단 보고"
+};
+const demoGroups = ["research","export","import","idle","license_wait","verification"];
+const colors = ["#a35337","#257455","#247068","#899585","#ba8624","#70569a"];
+const roleName = role => ({research:"조사", implement:"구현", accept:"인수", verify:"검증"}[role] || role);
+const label = id => labels[id] || (id.startsWith("task:") ? id.slice(5) : id);
+const when = t => !t ? "미확인" : t.includes("T") ? new Date(t).toLocaleString("ko-KR") : t;
+const text = (id, value) => {el(id).textContent = value};
+function node(tag, value, cls) {
+  const item = document.createElement(tag);
+  if (value !== undefined) item.textContent = value;
+  if (cls) item.className = cls;
+  return item;
+}
+function details(title, value) {
+  const item = node("details");
+  item.append(node("summary",title),node("p",value));
+  return item;
+}
+function options(select, values, labels = values) {
+  const previous = select.value;
+  select.replaceChildren(...values.map((v,i) => new Option(labels[i],v)));
+  if (values.includes(previous)) select.value = previous;
+}
+let catalog = [], epoch = 0, navigation = 0, latest = null, shown = null;
+let selected = "", following = true, playing = false, desired = null, playTimer;
+let lastSuccess = "", connection = "", busy = false, historyBusy = false;
+const dots = new Map();
+let zones = new Map();
+function status(message) {
+  connection = message;
+  text("connection", message + "　·　마지막 성공 " + (lastSuccess || "아직 없음"));
+}
+function choose(wid) {
+  selected = wid;
+  el("picker").value = wid;
+  for (const [id,dot] of dots) dot.setAttribute("aria-pressed",String(id === wid));
+  const w = shown.workers.find(w => w.worker_id === wid);
+  if (!w) {text("trail","배정된 워커가 없습니다."); return}
+  const summary = [wid, roleName(w.role), (w.name || "작업") + " (" + w.task_id + ")", label(w.group),
+    "시도 " + (w.attempt_id || "예시 배정"), "호스트 확인 " + when(w.last_checked_at)];
+  el("trail").replaceChildren(node("strong",summary.join(" · ")),
+    node("div",w.history.map(h => when(h.time) + " " + label(h.group) +
+      (h.attempt_id ? " · " + h.attempt_id : "")).join(" › ")));
+  if (w.session_id) el("trail").append(node("div", [w.session_id, w.host_state || w.host_status].join(" · ")));
+  if (w.progress) el("trail").append(node("div", [w.progress.stage, w.progress.time].filter(Boolean).join(" · ")));
+  const related = shown.activity.filter(a => w.attempt_id && a.detail.includes(w.attempt_id));
+  if (related.length) el("trail").append(details("관련 활동 " + related.length + "건",
+    related.map(a => "#" + a.cursor + " " + a.title + " · " + a.detail).join(" / ")));
+}
+function layout(){
+  for (const [id,{zone,ids}] of zones){
+    const grid = !zone.querySelector(".hub");
+    const width = zone.clientWidth, columns = Math.max(1,Math.floor((width-20)/18));
+    zone.style.height = Math.max(142,grid ? 68+Math.ceil(ids.length/columns)*18 : 142)+"px";
+    ids.forEach((wid,i) => {
+      let x, y;
+      if (grid){
+        const rowLength = Math.min(columns,ids.length);
+        x = width/2 + (i%columns-(rowLength-1)/2)*18;
+        y = 55+Math.floor(i/columns)*18;
+      } else {
+        const ring = i < 8 ? 0 : 1, slots = ring ? 12 : 8;
+        const angle = (i-(ring ? 8 : 0))*2*Math.PI/slots-Math.PI/2;
+        x = width/2+Math.cos(angle)*(ring ? 35 : 21);
+        y = zone.clientHeight*.61+Math.sin(angle)*(ring ? 35 : 21);
+      }
+      dots.get(wid).style.transform = "translate("+(zone.offsetLeft+x-9)+"px,"+(zone.offsetTop+y-9)+"px)";
+    });
+  }
+}
+new ResizeObserver(layout).observe(el("board"));
+function renderMap(d){
+  const groups = new Map((d.project === "demo" ? demoGroups : []).map(k=>[k,[]]));
+  const roles = new Map();
+  for (const w of d.workers){
+    if (!groups.has(w.group)) groups.set(w.group,[]);
+    groups.get(w.group).push(w.worker_id);
+    const role = roleName(w.role);
+    roles.set(role,(roles.get(role)||0)+1);
+  }
+  text("team",[d.goal_id,d.project==="demo" ? "리드 1명" : "리드 " + (d.lead || "미확인"),"워커 "+d.workers.length+"명",
+    ...Array.from(roles,([k,v])=>k+" "+v+"명")].join(" · "));
+  for (const {zone} of zones.values()) zone.remove();
+  zones = new Map();
+  const current = new Set(d.workers.map(w=>w.worker_id));
+  for (const [wid,dot] of dots) if (!current.has(wid)){dot.remove(); dots.delete(wid)}
+  for (const [id,ids] of groups){
+    const zone = node("div",undefined,"zone");
+    zone.dataset.id = id;
+    const taskName = id.startsWith("task:") && d.workers.find(w => w.task_id === id.slice(5))?.name;
+    const h = node("h3",taskName ? taskName + " (" + id.slice(5) + ")" : label(id)); h.append(node("output",ids.length+"명")); zone.append(h);
+    if ((demoGroups.includes(id) || id.startsWith("task:")) && ids.length<=20 &&
+        !["idle","license_wait"].includes(id)) zone.append(node("i",undefined,"hub"));
+    el("board").append(zone); zones.set(id,{zone,ids});
+    for (const wid of ids){
+      let dot = dots.get(wid);
+      if (!dot){
+        dot = node("button",undefined,"agent"); dot.tabIndex = -1;
+        dot.onclick = ()=>choose(wid); el("board").append(dot); dots.set(wid,dot);
+      }
+      dot.style.setProperty("--ink",colors[demoGroups.indexOf(id)] || "#276d5c");
+      dot.title = wid + " · " + label(id); dot.setAttribute("aria-label",dot.title);
+    }
+  }
+  options(el("picker"),[...current].sort());
+  choose(current.has(selected) ? selected : el("picker").options[0]?.value || "");
+  layout();
+}
+function drawChart(d){
+  const chart = el("chart"), ns = "http://www.w3.org/2000/svg";
+  chart.replaceChildren(); text("evidence","");
+  function shape(tag,attrs) {
+    const n = document.createElementNS(ns,tag);
+    for (const [k,v] of Object.entries(attrs)) n.setAttribute(k,v);
+    chart.append(n); return n;
+  }
+  shape("path",{d:"M12 10H388 M12 50H388 M12 90H388",stroke:"#dce6de",fill:"none"});
+  const ceiling = Math.max(1,d.note_count,d.merged_pr_count);
+  for (const key of ["pr","note"]){
+    const pr = key === "pr", name = pr ? "PR 병합" : "작업 노트";
+    const ink = pr ? "#327855" : "#987238";
+    const xy = (p,i)=>[12+i*376/Math.max(1,d.chart.length-1),90-p[key]*75/ceiling];
+    const points = [];
+    d.chart.forEach((p,i)=>{
+      if (!i || i===d.chart.length-1 || p[key]!==d.chart[i-1][key] || p[key]!==d.chart[i+1][key]) points.push(xy(p,i));
+    });
+    shape("polyline",{points:points.map(p=>p.join(",")).join(" "),stroke:ink,fill:"none","stroke-width":3,
+      "stroke-dasharray":pr ? "none" : "5 3"});
+    const receipts = [];
+    d.chart.forEach((p,i)=>{
+      if (p[key] <= (d.chart[i-1]?.[key] || 0)) return;
+      receipts.push(d.activity[i].title+" · "+d.activity[i].detail);
+      const evidence = receipts.join(" / "), caption = name+" "+p[key]+"건 · 사건 "+p.cursor;
+      const [cx,cy] = xy(p,i);
+      const dot = shape("circle",{cx,cy,r:5,fill:ink,tabindex:0,role:"button","aria-label":caption});
+      dot.onclick = ()=>text("evidence",caption+"　"+evidence);
+      dot.onkeydown = e=>{if (["Enter"," "].includes(e.key)){e.preventDefault(); dot.onclick()}};
+    });
+  }
+}
+function feed(){
+  const filter = el("filter").value;
+  const rows = shown.activity.filter(a=>filter === "전체" || a.kind === filter ||
+    (filter === "PR 병합" && a.confirmed_merge));
+  const list = el("feed");
+  list.replaceChildren();
+  rows.reverse();
+  function page(start) {
+    for (const a of rows.slice(start,start+100)) list.append(details(when(a.time)+" · "+a.kind+"　"+a.title,a.detail));
+    if (start+100 < rows.length) {
+      const more = node("button","이전 기록 더 보기");
+      more.onclick=()=>{more.remove(); page(start+100)};
+      list.append(more);
+    }
+  }
+  page(0);
+  if (!rows.length) text("feed","이 시점까지 해당 기록이 없습니다.");
+}
+function controls(){
+  if (!shown) return;
+  const w = shown.waits;
+  const seconds = following ? w.oldest_lead_seconds : (w.event_lead_seconds ?? w.oldest_lead_seconds);
+  text("queue","리드 판단 "+w.lead+"건 · 최장 "+Math.floor(seconds)+"초　환경 대기 "+
+    w.environment+"명　사용자 응답 "+w.user+"건　연락 두절 "+w.unknown+"명");
+  for (const review of shown.pr_materials || []) {
+    if (review.url) {
+      const link = node("a", review.pr_unit);
+      link.href = review.url; el("queue").append(link);
+    } else el("queue").append(details(review.pr_unit + " · 초안 게시 승인 대기",
+      [review.base_sha, review.head_sha].filter(Boolean).join(" → ")));
+  }
+  for (const task of shown.waiting_tasks || [])
+    el("queue").append(details(task.name + " (" + task.task_id + ")", task.reason + " · " + task.next_action));
+  text("mode",(shown.project === "demo" ? "예시 · KST" : "실제 프로젝트")+" / "+
+    (following ? "실시간" : playing ? "자동 재생" : "시점 고정"));
+  text("live",following ? "실시간 정지" : "실시간 복귀");
+  text("play",playing ? "재생 정지" : "자동 재생");
+  el("time").max = latest?.latest || shown.latest;
+  el("time").value = desired ?? shown.cursor;
+  text("end","최신 #"+el("time").max);
+  el("prev").disabled = Number(el("time").value)<=1;
+  el("next").disabled = Number(el("time").value)>=Number(el("time").max);
+}
+function shortTitle(request){
+  const sentences = request.trim().split(/(?:\n+|(?<=[.!?。])\s+)/).filter(Boolean);
+  const action = /(?:주세요|하라|구현|수정|생성|작성|추가|만들|\b(?:build|create|fix|implement|update)\b)/i;
+  const title = [...sentences].reverse().find(s => action.test(s)) || sentences[0] || request;
+  const chars = Array.from(title.trim());
+  return chars.length > 48 ? chars.slice(0,47).join("") + "…" : chars.join("");
+}
+function eventTime(time){
+  if (/^\d{2}:\d{2}$/.test(time)){
+    const [hour,minute] = time.split(":").map(Number);
+    return (hour*60+minute)*60000;
+  }
+  return Date.parse(time);
+}
+function showElapsed(){
+  if (!latest) return;
+  const events = latest.activity;
+  const closed = events.find(e => e.closed);
+  const end = closed ? eventTime(closed.time) :
+    latest.project === "demo" ? eventTime(events.at(-1).time) : Date.now();
+  const seconds = Math.max(0,Math.floor((end-eventTime(events[0].time))/1000));
+  text("elapsed","전체 경과시간 " + (seconds>=3600 ? Math.floor(seconds/3600) + "시간 " : "") +
+    Math.floor(seconds/60)%60 + "분 " + seconds%60 + "초");
+}
+let reviewKey;
+function renderKnowledge(d){
+  const panel = el("knowledge");
+  panel.hidden = !Array.isArray(d.knowledge_candidates);
+  const key = JSON.stringify([d.project,d.goal_id,d.knowledge_candidates]);
+  if (reviewKey === key) return;
+  reviewKey = key;
+  const list = el("candidates");
+  list.replaceChildren();
+  if (panel.hidden) return;
+  if (!d.knowledge_candidates.length) list.append(node("p","검토할 후보가 없습니다."));
+  for (const row of d.knowledge_candidates){
+    const item = node("article");
+    const mode = {local:"로컬 후보",central:"중앙 검토 후보",unknown:"범위 미확인"}[row.mode];
+    item.append(node("h3",row.summary),node("p",mode + (row.reasons.length ? " · 보류 · "+row.reasons.join(" · ") : "")));
+    if (row.conditions.length) item.append(node("p","적용 조건 · "+row.conditions.join(" · ")));
+    if (row.evidence.length) item.append(node("p","근거 · "+row.evidence.join(" · ")));
+    for (const source of row.sources){
+      const entry = details("출처 "+source.id,source.body);
+      if (source.task) entry.append(node("p","작성 작업 · "+source.task));
+      for (const r of source.recipients || [])
+        entry.append(node("p","수신 작업 · "+r.task+" · "+(r.response || "응답 대기")));
+      item.append(entry);
+    }
+    list.append(item);
+  }
+}
+function render(d){
+  renderKnowledge(d);
+  if (shown === d) {controls(); return}
+  shown = d; el("workspace").hidden = false;
+  const title = shortTitle(d.title);
+  text("goalTag","GOAL / "+d.goal_id);
+  text("title",title);
+  document.title=title+" · JalHarness";
+  text("original",d.title);
+  showElapsed();
+  text("target","통합 대상 "+d.target_ref+"　→　최종 "+d.final_ref);
+  const a = d.activity.at(-1);
+  text("stage","#"+d.cursor+"　"+when(a.time)+"　"+a.title);
+  controls(); renderMap(d);
+  const stats = [["충족된 기준",d.criteria_passed+" / "+d.criteria_total],["병합된 PR",d.merged_pr_count],
+    ["작업 노트",d.note_count],["최종 대상",d.final_ref.replace(/^refs\/heads\//,"")]];
+  el("stats").replaceChildren(...stats.map(([k,v])=>{
+    const card=node(k==="작업 노트" ? "button" : "div",undefined,"card");
+    if (k==="작업 노트"){
+      const list = el("noteList");
+      card.setAttribute("aria-controls",list.id);
+      card.setAttribute("aria-expanded",String(!list.hidden));
+      card.onclick=()=>{list.hidden=!list.hidden; card.setAttribute("aria-expanded",String(!list.hidden))};
+      list.replaceChildren(...(d.notes || []).map(n=>{
+        const entry=node("article");
+        entry.append(node("strong",n.note_id),node("p",n.body));
+        return entry;
+      }));
+      if (!d.notes?.length) list.textContent="작성된 노트가 없습니다.";
+    }
+    card.append(node("small",k),node("strong",v));return card;
+  }));
+  el("criteria").replaceChildren(...d.criteria.map(c=>details(c.title+"　"+c.status,c.evidence)));
+  drawChart(d); feed();
+}
+function errMsg(code, statusCode){
+  if (statusCode === 403 || code === "access_denied") return "권한 거부";
+  if (code === "database_missing") return "목표 DB 미생성";
+  if (code === "unsupported_schema_version") return "지원하지 않는 DB 버전";
+  if (code === "collection_unavailable") return "수집 지연 · 재시도 중";
+  return navigator.onLine ? "연결 중단 · 재연결 중" : "오프라인 · 연결 대기";
+}
+async function fetchView(cursor, token, nav){
+  const project = el("project").value, goal = el("goal").value;
+  const valid = ()=>token===epoch && (cursor===null || nav===navigation);
+  const qs = new URLSearchParams({project,goal});
+  const prefix = latest;
+  const after = Math.min(cursor ?? Infinity, prefix?.cursor || 0);
+  if (after && prefix.activity[after-1]?.event_id) {
+    qs.set("after",after); qs.set("anchor",prefix.activity[after-1].event_id);
+  }
+  if (cursor!==null) qs.set("cursor",cursor);
+  const slow = setTimeout(()=>{if(valid()) status("수집 지연 · 응답 대기")},900);
+  try {
+    const response = await fetch("/api/view?"+qs,{signal:AbortSignal.timeout(12000)});
+    if (!response.ok){
+      const body = await response.json().catch(()=>({}));
+      throw new Error(errMsg(body.error,response.status));
+    }
+    const d = await response.json();
+    if (!valid() || d.project!==project || d.goal_id!==goal) return;
+    if (d.history_after) {
+      d.activity = prefix.activity.slice(0,d.history_after).concat(d.activity);
+      d.chart = prefix.chart.slice(0,d.history_after).concat(d.chart);
+    }
+    const recovered = lastSuccess && !connection.startsWith("연결 정상");
+    lastSuccess = new Date().toLocaleTimeString("ko-KR");
+    status(recovered ? "연결 정상 · 재연결됨" : "연결 정상");
+    if (cursor===null){
+      if (!latest || d.cursor>latest.cursor) latest=d;
+      else if (d.cursor===latest.cursor && d.observed_at && (!latest.observed_at || d.observed_at>latest.observed_at)){
+        latest.observed_at=d.observed_at;
+        latest.waits=d.waits;
+      }
+      if (following) render(latest);
+      else if (!historyBusy && desired!==null && desired!==shown?.cursor) seek(desired,playing);
+      else controls();
+    } else if (d.cursor===cursor) render(d);
+  } catch(e){
+    if (valid()) status(e instanceof TypeError || e.name==="TimeoutError" ? errMsg("",0) : e.message);
+  } finally {clearTimeout(slow)}
+}
+async function poll(){
+  if (busy || !el("goal").value) return;
+  busy=true; const token=epoch;
+  try {await fetchView(null,token,navigation)} finally {if(token===epoch) busy=false}
+}
+async function seek(cursor, auto=false){
+  if (!shown) return;
+  following=false; playing=auto; desired=Number(cursor); historyBusy=true;
+  const nav=++navigation, token=epoch;
+  controls();
+  try {await fetchView(desired,token,nav)} finally {if(nav===navigation){historyBusy=false;controls()}}
+}
+function switchGoal(){
+  epoch++; navigation++; busy=false; historyBusy=false; following=true; playing=false;
+  clearTimeout(playTimer); el("noteList").hidden=true; el("request").open=false;
+  document.title="JalHarness · 목표 워크스페이스";
+  latest=null; shown=null; selected=""; desired=null; lastSuccess="";
+  el("workspace").hidden=true; el("filter").value="전체";
+  status("연결 중"); poll();
+}
+function switchProject(goal){
+  const p=catalog.find(p=>p.project===el("project").value);
+  options(el("goal"),p?.goals || []);
+  if (p?.goals.includes(goal)) el("goal").value=goal;
+  switchGoal();
+  if (!p?.goals.length) status(p?.error ? errMsg(p.error,0) : "등록된 목표 없음");
+}
+async function loadCatalog(){
+  try {
+    const response=await fetch("/api/projects");
+    if (!response.ok) throw new Error();
+    catalog=await response.json();
+    options(el("project"),catalog.map(p=>p.project),catalog.map(p=>p.name || p.project));
+    const params=new URLSearchParams(location.search);
+    const project=params.get("project");
+    if (catalog.some(p=>p.project===project)) el("project").value=project;
+    const target=params.get("goal");
+    const entry=catalog.find(p=>p.project===project);
+    if (target && entry && !entry.goals.includes(target)){
+      el("goal").replaceChildren();
+      status(entry.error ? errMsg(entry.error,0) : "목표 등록 대기");
+      return;
+    }
+    switchProject(target);
+  } catch {status(errMsg("",0))}
+}
+el("project").onchange=()=>switchProject(); el("goal").onchange=switchGoal;
+el("picker").onchange=e=>choose(e.target.value);
+options(el("filter"),["전체","계획","노트","PR 병합","PR","외부 검증","지식","배정","실행","판단","기타"]);
+el("filter").onchange=feed;
+el("time").oninput=e=>seek(e.target.value);
+el("next").onclick=()=>seek(Number(el("time").value)+1);
+el("prev").onclick=()=>seek(Number(el("time").value)-1);
+el("live").onclick=()=>{
+  navigation++; historyBusy=false; playing=false; following=!following; desired=null;
+  if(following && latest){render(latest);poll()} controls();
+};
+let replayEnd, autoStep, autoStart, firstCursor, intervalStart, remaining, rate;
+function scheduleStep(reset){
+  clearTimeout(playTimer);
+  if (!playing || historyBusy) return;
+  if (shown.cursor >= replayEnd){playing=false; controls(); return}
+  const now = performance.now();
+  const events = latest.activity;
+  const gap = Math.max(0,eventTime(events[shown.cursor].time)-eventTime(events[shown.cursor-1].time));
+  if (reset) remaining=gap;
+  else remaining=Math.max(0,remaining-(now-intervalStart)*rate);
+  intervalStart=now;
+  const auto=el("speed").value==="auto";
+  if (auto && !reset){autoStart=now; firstCursor=shown.cursor}
+  const delay=auto ? Math.max(0,autoStart+(shown.cursor-firstCursor+1)*autoStep-now) :
+    remaining/Number(el("speed").value);
+  rate=auto ? remaining/Math.max(1,delay) : Number(el("speed").value);
+  const nav=navigation;
+  playTimer=setTimeout(async ()=>{
+    if (!playing || navigation!==nav) return;
+    if (delay>2147483647){scheduleStep(false); return}
+    // 촘촘한 기록에서는 조회와 렌더링 중 흐른 시간까지 다음 표시 시점에 반영한다.
+    let cursor=shown.cursor+1;
+    if (auto){
+      const due=firstCursor+Math.floor((performance.now()-autoStart)/autoStep);
+      cursor=Math.min(replayEnd,Math.max(cursor,due));
+    }
+    await seek(cursor,true);
+    if (playing && navigation===nav+1 && shown.cursor===cursor) scheduleStep(true);
+    else if (navigation===nav+1){playing=false; desired=shown.cursor; controls()}
+  },Math.min(delay,2147483647));
+}
+el("speed").onchange=()=>scheduleStep(false);
+el("play").onclick=async ()=>{
+  clearTimeout(playTimer);
+  following=false;
+  if(playing){
+    navigation++; historyBusy=false; desired=shown.cursor; playing=false;
+  } else {
+    playing=true; replayEnd=latest.cursor;
+    firstCursor=shown.cursor>=replayEnd ? 1 : shown.cursor;
+    autoStart=performance.now();
+    autoStep=Math.min(1500,24000/Math.max(1,replayEnd-1));
+    const nav=navigation;
+    if(shown.cursor!==firstCursor || historyBusy){
+      await seek(firstCursor,true);
+      if(navigation!==nav+1) return;
+      if(shown.cursor!==firstCursor) playing=false;
+    }
+    scheduleStep(true);
+  }
+  controls();
+};
+setInterval(showElapsed,1000);
+window.addEventListener("offline",()=>status("오프라인 · 연결 대기"));
+window.addEventListener("online",()=>{status("재연결 중");poll()});
+setInterval(()=>el("goal").value ? poll() : loadCatalog(),1500);
+loadCatalog();

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "common": [
+    ".agents/references/project-guidance.md",
+    ".agents/references/agent-collaboration.md",
+    ".agents/references/knowledge-system.md"
+  ],
+  "domains": {}
+}

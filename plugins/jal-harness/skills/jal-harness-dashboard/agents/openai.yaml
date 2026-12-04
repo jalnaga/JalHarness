@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Dashboard"
+  short_description: "현재 프로젝트의 목표와 재사용 지식 후보 보기"
+  default_prompt: "Use $jal-harness-dashboard to open the dashboard for this project."

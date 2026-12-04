@@ -1,0 +1,20 @@
+{
+  "name": "jal-harness",
+  "version": "0.6.10",
+  "description": "Connect native agent collaboration and acceptance testing with shared project knowledge.",
+  "author": {
+    "name": "jalnaga",
+    "url": "https://github.com/jalnaga"
+  },
+  "homepage": "https://github.com/jalnaga/JalHarness",
+  "repository": "https://github.com/jalnaga/JalHarness",
+  "license": "MIT",
+  "keywords": [
+    "agents-md",
+    "codex",
+    "claude-code",
+    "workflow",
+    "multi-repo"
+  ],
+  "skills": "./skills/"
+}

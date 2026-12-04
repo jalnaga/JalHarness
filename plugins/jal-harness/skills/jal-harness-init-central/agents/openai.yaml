@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Init Central"
+  short_description: "Initialize a central guidance repository"
+  default_prompt: "Use $jal-harness-init-central to create a central JalHarness repository."

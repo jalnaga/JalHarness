@@ -1,0 +1,180 @@
+"""기존 잠금 아래 소유권 정본을 SQL로 옮기고 호환 CLI에 같은 상태를 제공한다."""
+import hashlib
+import json
+from pathlib import Path
+
+from . import store, workers
+from .plan import GoalError
+
+
+REGISTRY = "jal-harness-task-ownership.json"
+DATABASE = "jal-harness-goals.sqlite3"
+
+
+def migrated(document):
+    return document.get("schema_version") == 2 and document.get("authority") == "goal_sql"
+
+
+def check_legacy_start(common, scope):
+    database = store.authority(common)
+    if database.exists():
+        with store.transaction(database, False) as db:
+            validate_claims(db, {"tasks": [{"scopes": scope}]})
+
+
+def verify_database(db, marker):
+    project = db.execute("SELECT project_id FROM project").fetchone()
+    if project is None or marker.get("project_id") != project[0] or db.execute("PRAGMA user_version").fetchone()[0] != 2:
+        raise GoalError("ownership_recovery_required")
+
+
+def compat_read(common, marker):
+    with store.transaction(store.authority(common), False) as db:
+        verify_database(db, marker)
+        row = db.execute("SELECT document FROM compatibility WHERE id=1").fetchone()
+        if not row:
+            raise GoalError("ownership_recovery_required")
+        return json.loads(row[0])
+
+
+def compat_save(common, data, marker):
+    with store.transaction(store.authority(common), True) as db:
+        verify_database(db, marker)
+        validate_claims(db, data)
+        updated = db.execute("UPDATE compatibility SET document=?, writes=writes+1 WHERE id=1",
+                             (json.dumps(data),))
+        if updated.rowcount != 1:
+            raise GoalError("ownership_recovery_required")
+
+
+def validate_claims(db, document):
+    for attempt in store.project_attempts(db):
+        if workers.holds_resources(attempt) and any(
+            workers.overlaps(row["scopes"], attempt["scope"]) for row in document["tasks"]
+        ):
+            raise GoalError("ownership_conflict")
+
+
+def guard_claim(db, common, checkout, request):
+    path = common / REGISTRY
+    if not path.exists():
+        if request["scope"] and (Path(checkout) / ".jal-harness/project.json").is_file():
+            raise GoalError("ownership_migration_required")
+        return
+    registry = json.loads(path.read_bytes())
+    if migrated(registry):
+        verify_database(db, registry)
+        row = db.execute("SELECT document FROM compatibility WHERE id=1").fetchone()
+        if not row:
+            raise GoalError("ownership_recovery_required")
+        registry = json.loads(row[0])
+    elif registry.get("schema_version") != 1:
+        raise GoalError("unknown_ownership")
+    elif request["scope"]:
+        raise GoalError("ownership_migration_required")
+    if any(workers.overlaps(task["scopes"], request["scope"]) for task in registry["tasks"]):
+        raise GoalError("ownership_conflict")
+
+
+def validate(tasks, data):
+    if (not isinstance(data, dict) or not isinstance(data.get("tasks"), list)
+            or Path(data["base_checkout"]).resolve() != tasks.base):
+        tasks.fail("기준 checkout 또는 소유권 문서가 올바르지 않습니다.")
+    rows = data["tasks"]
+    by_id = {tasks.identifier(row["task_id"]): row for row in rows}
+    if (data.get("schema_version") != 1 or len(rows) != len(by_id)
+            or len({Path(row["worktree"]).resolve() for row in rows}) != len(rows)
+            or len({row["branch"] for row in rows}) != len(rows)):
+        tasks.fail("중복 소유자 또는 잘못된 소유권 판본입니다.")
+    families = {}
+    for row in rows:
+        if not row["coordinator"] or not row["scopes"]:
+            tasks.fail("소유자와 범위를 확인하세요.")
+        for area in row["scopes"]:
+            tasks.scope(area)
+        ancestors = set()
+        parent = row.get("parent_task")
+        while parent:
+            if parent not in by_id or parent == row["task_id"] or parent in ancestors:
+                tasks.fail("부모 배정이 일치하지 않습니다.")
+            ancestors.add(parent)
+            if not workers.within(row["scopes"], by_id[parent]["scopes"]):
+                tasks.fail("부모의 범위를 벗어난 배정입니다.")
+            parent = by_id[parent].get("parent_task")
+        families[row["task_id"]] = ancestors
+    for index, row in enumerate(rows):
+        for other in rows[:index]:
+            if (row["task_id"] not in families[other["task_id"]]
+                    and other["task_id"] not in families[row["task_id"]]
+                    and workers.overlaps(row["scopes"], other["scopes"])):
+                tasks.fail("겹치는 소유 범위입니다.")
+
+
+def migrate(tasks):
+    exists = tasks.registry.exists()
+    document = tasks.api.read_json(tasks.registry) if exists else tasks.read()
+    switched = migrated(document)
+    original_exists = document.get("original_exists", True) if switched else exists
+    if not exists and not (tasks.base / ".jal-harness/project.json").is_file():
+        tasks.fail("기존 프로젝트의 소유권 정본을 확인하세요.")
+    raw = tasks.registry.read_bytes() if exists else tasks.api.encoded(document)
+    if switched:
+        digest = document["source_sha256"]
+    else:
+        digest = hashlib.sha256(raw).hexdigest()
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        tasks.fail("소유권 백업 해시를 확인하세요.")
+    backup = tasks.common / ("jal-harness-ownership-" + digest + ".bak")
+    tasks.api.no_symlink_path(backup)
+    source = backup.read_bytes() if switched else raw
+    if hashlib.sha256(source).hexdigest() != digest:
+        tasks.fail("원본 바이트가 미리보기와 다릅니다.")
+    data = json.loads(source)
+    validate(tasks, data)
+    rollback = tasks.args.rollback
+    print("BACKUP_PATH=" + str(backup))
+    plan = tasks.api.preview("ownership-migrate", dict(source=digest, base=str(tasks.base),
+                                                       backup=str(backup), original_exists=original_exists, rollback=rollback))
+    if not tasks.api.require_apply(tasks.args, plan):
+        return
+    if rollback and not switched and not backup.is_file():
+        tasks.fail("복귀할 SQL 소유권이 없습니다.")
+    database = store.authority(tasks.common)
+    if switched and not database.is_file():
+        tasks.fail("SQL 정본이 없어 백업만으로는 복구할 수 없습니다.")
+    if not backup.exists():
+        tasks.api.atomic_write(backup, source)
+    if backup.read_bytes() != source:
+        tasks.fail("기존 백업이 원본과 다릅니다.")
+    marker = dict(schema_version=2, authority="goal_sql", base_checkout=str(tasks.base),
+                  source_sha256=digest, original_exists=original_exists)
+    database = store.authority(tasks.common, create=True)
+    with store.transaction(database, True) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS compatibility
+                      (id INTEGER PRIMARY KEY CHECK(id=1), source TEXT, document TEXT,
+                       writes INTEGER, initial_events INTEGER)""")
+        current = db.execute("SELECT * FROM compatibility WHERE id=1").fetchone()
+        count = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        marker["project_id"] = db.execute("SELECT project_id FROM project").fetchone()[0]
+        if switched:
+            verify_database(db, document)
+            if not current or current["source"] != digest:
+                tasks.fail("SQL 정본과 승인한 백업이 다릅니다.")
+        if rollback:
+            if current and (current["writes"] or current["initial_events"] != count):
+                tasks.fail("새 SQL 쓰기가 있어 순방향 복구가 필요합니다.")
+            if switched:
+                if original_exists:
+                    tasks.api.atomic_write(tasks.registry, source)
+                else:
+                    tasks.registry.unlink()
+            db.execute("DELETE FROM compatibility")
+            db.execute("PRAGMA user_version=1")
+        elif not switched:
+            validate_claims(db, data)
+            db.execute("INSERT OR REPLACE INTO compatibility VALUES(1,?,?,0,?)",
+                       (digest, source.decode("utf-8"), count))
+            db.execute("PRAGMA user_version=2")
+    # SQL 준비·구버전 목표 CLI 차단 후 JSON을 원자 교체한다. 그 전에는 기존 파일이 정본이다.
+    if not rollback and not switched:
+        tasks.api.atomic_write(tasks.registry, tasks.api.encoded(marker))

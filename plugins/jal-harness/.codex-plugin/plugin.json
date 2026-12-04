@@ -1,0 +1,38 @@
+{
+  "name": "jal-harness",
+  "version": "0.6.10+codex.20261204160453",
+  "description": "Connect native agent collaboration and acceptance testing with shared project knowledge.",
+  "author": {
+    "name": "jalnaga",
+    "url": "https://github.com/jalnaga"
+  },
+  "homepage": "https://github.com/jalnaga/JalHarness",
+  "repository": "https://github.com/jalnaga/JalHarness",
+  "license": "MIT",
+  "keywords": [
+    "agents-md",
+    "codex",
+    "claude-code",
+    "workflow",
+    "multi-repo"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "JalHarness",
+    "shortDescription": "Connect project repositories to shared guidance",
+    "longDescription": "Connect independent projects to shared knowledge, use native plans and tester-first acceptance verification, and safely update managed guidance.",
+    "developerName": "jalnaga",
+    "category": "Productivity",
+    "capabilities": [
+      "Instructions",
+      "Workspace setup"
+    ],
+    "websiteURL": "https://github.com/jalnaga/JalHarness",
+    "defaultPrompt": [
+      "Initialize this folder as a JalHarness central repository.",
+      "Initialize a project linked to this JalHarness central repository.",
+      "Check this JalHarness central repository and its projects.",
+      "Update this JalHarness repository safely."
+    ]
+  }
+}

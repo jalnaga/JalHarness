@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Configure"
+  short_description: "Set project knowledge mode, worker models and reasoning effort"
+  default_prompt: "Use $jal-harness-configure to review this project's knowledge mode and worker settings."

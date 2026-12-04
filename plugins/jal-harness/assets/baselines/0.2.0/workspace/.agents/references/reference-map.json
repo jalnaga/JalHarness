@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "common": [".agents/references/project-guidance.md"],
+  "domains": {}
+}

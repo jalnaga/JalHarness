@@ -1,0 +1,4 @@
+interface:
+  display_name: "JalHarness Init"
+  short_description: "Initialize a project with local or central knowledge"
+  default_prompt: "Use $jal-harness-init to initialize this project with local or central knowledge."
