@@ -2,7 +2,7 @@
 
 JalHarness는 Codex와 Claude Code에서 독립 Git 프로젝트를 만들고 작업을 실행·검증하는 플러그인입니다. 프로젝트 안에서 지식을 관리하거나, 여러 프로젝트에서 쓸 지침을 중앙 저장소에 모을 수 있습니다.
 
-[변경 이력](CHANGELOG.md)
+[Releases](https://github.com/jalnaga/JalHarness/releases) · [변경 이력](CHANGELOG.md)
 
 ## 설치
 

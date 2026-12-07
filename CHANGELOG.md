@@ -1,5 +1,34 @@
 # JalHarness 변경 이력
 
+## v0.6.10
+
+JalHarness의 첫 정식 릴리스입니다.
+
+### 주요 기능
+
+- Codex와 Claude Code에서 독립 Git 프로젝트를 만들고, 작업 구현과 검증을 담당자에게 나누어 맡길 수 있습니다.
+- 프로젝트별 지침을 로컬에 두거나 여러 프로젝트에서 공유할 지침을 중앙 저장소에 모을 수 있습니다.
+
+### 설치 및 다운로드
+
+공개 마켓에서 설치하려면 아래 설치 방법을 따르세요. 로컬에 설치하려면 `JalHarness-v0.6.10.zip`을 다운로드하고 같은 이름의 `.sha256` 파일을 열어 ZIP의 SHA-256과 대조하세요. 압축을 푼 뒤 README.md가 있는 폴더에서 사용 중인 호스트의 명령을 실행하세요.
+
+**Codex**
+
+```sh
+codex plugin marketplace add "$PWD"
+codex plugin add jal-harness@jal-harness
+```
+
+**Claude Code**
+
+```sh
+claude plugin marketplace add "$PWD"
+claude plugin install jal-harness@jal-harness
+```
+
+[설치 방법](https://github.com/jalnaga/JalHarness/blob/v0.6.10/README.md#설치) · [전체 변경 이력](https://github.com/jalnaga/JalHarness/blob/v0.6.10/CHANGELOG.md)
+
 ## 공개 저장소 배포 기록
 
 - **2026-12-07 (한국 시간)** — 공개 README를 설치와 시작 방법 중심으로 줄이고, 새 프로젝트를 만들거나 작업을 맡기는 예시를 담았습니다.
