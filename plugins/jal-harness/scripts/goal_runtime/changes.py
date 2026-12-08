@@ -1,6 +1,7 @@
 """목표별 PR 의도, 호스트 관측 및 실제 Git 도달을 기록한다."""
 from contextlib import contextmanager
 import os
+from pathlib import Path
 import re
 import subprocess
 from uuid import uuid4
@@ -16,6 +17,12 @@ OPERATIONS = {
     "criterion.report": ("criterion_id", "target_sha", "outcome", "evidence_ref"),
     "goal.close": ("target_ref", "final_sha"),
 }
+GIT_ENV_KEYS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_ALLOW_PROTOCOL")
+GIT_SETUP_ENV = {"GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
+                 "GIT_IMPLICIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"}
+GIT_CONFIG_KEY = re.compile(r"[A-Za-z0-9-]+\.(?:[^\r\n\0]+\.)?[A-Za-z][A-Za-z0-9-]*")
+GIT_SQ = r"'[^']*'(?:\\['!]'[^']*')*"
+GIT_PARAMETER = re.compile(rf"({GIT_SQ})(?:(=)({GIT_SQ})?)?(?=[ \t\r\n\v\f]|$)")
 
 
 def validate(op, req):
@@ -31,14 +38,111 @@ def validate(op, req):
                 raise GoalError("invalid_sha")
 
 
-def git_env():
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or
-            k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_ALLOW_PROTOCOL")}
+def command_config(source):
+    count = source.get("GIT_CONFIG_COUNT", "0")
+    if not re.fullmatch(r"[0-9]{1,10}", count) or int(count) > len(source) // 2:
+        raise GoalError("git_observation_failed")
+    for index in range(int(count)):
+        key = source.get(f"GIT_CONFIG_KEY_{index}")
+        value = source.get(f"GIT_CONFIG_VALUE_{index}")
+        if key is None or value is None:
+            raise GoalError("git_observation_failed")
+        yield key, value
+
+    # Git은 인덱스 설정 다음에 자체 인용 형식의 명령줄 설정을 적용한다.
+    parameters = source.get("GIT_CONFIG_PARAMETERS", "")
+    offset = 0
+    while offset < len(parameters):
+        match = GIT_PARAMETER.match(parameters, offset)
+        if not match:
+            raise GoalError("git_observation_failed")
+        key = re.sub(r"'\\(['!])'", r"\1", match[1][1:-1])
+        if match[2]:
+            yield key, re.sub(r"'\\(['!])'", r"\1", match[3][1:-1]) if match[3] is not None else None
+        else:
+            name, separator, value = key.partition("=")
+            yield name, value if separator else None
+        offset = match.end()
+        while offset < len(parameters) and parameters[offset] in " \t\r\n\v\f":
+            offset += 1
+
+
+def exact_local_path(value):
+    if not value or not isinstance(value, str) or value.startswith(("//", "\\\\")):
+        return None
+    parts = re.split(r"[/\\]" if os.name == "nt" else "/", value)
+    if any(part in (".", "..") for part in parts) or re.search(r"[\x00-\x1f\x7f*?]", value):
+        return None
+    path = Path(value)
+    return path if path.is_absolute() else None
+
+
+def git_env(checkout=None):
+    source = dict(os.environ)
+    env = {key: value for key, value in source.items() if not key.startswith("GIT_") or key in GIT_ENV_KEYS}
+    if checkout is None:
+        return env
+
+    if GIT_SETUP_ENV.intersection(source):
+        raise GoalError("git_observation_failed")
+    global_config = source.get("GIT_CONFIG_GLOBAL")
+    if global_config is not None and global_config != os.devnull and exact_local_path(global_config) is None:
+        raise GoalError("git_observation_failed")
+    if "GIT_TEST_ASSUME_DIFFERENT_OWNER" in source:
+        env["GIT_TEST_ASSUME_DIFFERENT_OWNER"] = source["GIT_TEST_ASSUME_DIFFERENT_OWNER"]
+
+    root = exact_local_path(os.fspath(checkout))
+    reset, exact = False, None
+    for key, value in command_config(source):
+        if not GIT_CONFIG_KEY.fullmatch(key):
+            raise GoalError("git_observation_failed")
+        key = key.lower()
+        if key == "safe.directory":
+            if not value:
+                reset, exact = True, None
+            elif root is not None and exact_local_path(value) == root:
+                exact = value
+        elif key.startswith(("include.", "includeif.", "safe.", "extensions.")):
+            raise GoalError("git_observation_failed")
+        elif key.startswith("core.") and key != "core.hookspath":
+            # 초기화에 영향을 주는 설정을 버리면 원래 Git이 거부한 접근이 허용될 수 있다.
+            if key != "core.autocrlf" or (value is not None and value.lower() not in (
+                    "true", "false", "input", "yes", "no", "on", "off", "0", "1")):
+                raise GoalError("git_observation_failed")
+
+    # 빈 값은 현재 경로에 해당하는 항목이 없어도 파일 설정의 이전 승인을 취소한다.
+    values = [""] if reset else []
+    if exact is not None:
+        values.append(exact)
+    if values:
+        env["GIT_CONFIG_COUNT"] = str(len(values))
+        for index, value in enumerate(values):
+            env[f"GIT_CONFIG_KEY_{index}"] = "safe.directory"
+            env[f"GIT_CONFIG_VALUE_{index}"] = value
+
+    if exact is not None:
+        verify_worktree(root, env)
+    return env
+
+
+def verify_worktree(root, env):
+    # Git 자체의 경로·소유권 검사를 현재 경로에 한정하며 실제 명령은 한 번만 실행한다.
+    result = subprocess.run(["git", "--no-replace-objects", "-C", root, "rev-parse", "--path-format=absolute",
+                             "--show-toplevel", "--is-inside-work-tree", "--is-bare-repository"],
+                            env=env, capture_output=True, timeout=30)
+    lines = result.stdout.splitlines()
+    if (result.returncode or len(lines) != 3 or lines[1:] != [b"true", b"false"] or
+            exact_local_path(os.fsdecode(lines[0])) != root or root.resolve() != root):
+        raise GoalError("git_observation_failed")
+
+
+def git_result(checkout, *args):
+    return subprocess.run(["git", "--no-replace-objects", "-C", checkout, *args],
+                          env=git_env(checkout), capture_output=True, timeout=30)
 
 
 def git(checkout, *args):
-    result = subprocess.run(["git", "--no-replace-objects", "-C", checkout, *args],
-                            env=git_env(), capture_output=True, timeout=30)
+    result = git_result(checkout, *args)
     if result.returncode:
         raise GoalError("git_observation_failed")
     return result.stdout
@@ -68,7 +172,7 @@ def pin_refs(checkout, refs):
             raise GoalError("invalid_sha")
         commands.append(f"verify {ref} {sha}")
     # SQL 커밋 동안 ref가 움직이지 않도록 Git 검증 트랜잭션을 먼저 준비한다.
-    with subprocess.Popen(["git", "-C", checkout, "update-ref", "--stdin"], env=git_env(),
+    with subprocess.Popen(["git", "-C", checkout, "update-ref", "--stdin"], env=git_env(checkout),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             proc.stdin.write("\n".join(["start", *commands, "prepare", ""]).encode())

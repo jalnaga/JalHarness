@@ -1,4 +1,5 @@
 """독립 CLI 호출의 계획·워커 결과를 Git 공통 디렉터리에 보존한다."""
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -7,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 if __name__ == "__main__":
@@ -20,6 +22,94 @@ def save(path, data):
     codex_host.publish(path, json.dumps(data, ensure_ascii=False).encode("utf8"))
 
 
+def native_directory(checkout, key):
+    directory = store.database_path(checkout).parent / "jal-goal-native" / sha256(json.dumps(key).encode()).hexdigest()
+    if directory.resolve() != directory:
+        raise ValueError("storage_path_redirected")
+    return directory
+
+
+def completed_blocker(checkout, family, delivery, attempt):
+    directory = native_directory(checkout, [family, "worker", attempt["launch_key"]])
+    intent, result = (directory / name for name in ("intent.json", "result.json"))
+    if any(path.resolve() != path or not path.is_file() for path in (intent, result)):
+        return False
+    # 결과는 모델 프로세스가 종료한 뒤 실행 잠금 안에서만 저장된다.
+    with attempt_lock(intent, "execute", wait=True):
+        recorded = orca_host.read(intent)
+        assignment = recorded.get("assignment", {})
+        expected = {key: attempt[key] for key in ("task_id", "attempt_id", "generation", "worker_id", "role", "scope", "base_sha")}
+        expected.update(goal_id=delivery["task"], delivery_worktree=delivery["worktree"],
+                        delivery_branch=delivery["feature_branch"], lead_id=delivery["lead"])
+        return (recorded.get("family") == family and recorded.get("planning") is False
+                and all(assignment.get(key) == value for key, value in expected.items())
+                and orca_host.read(result) == attempt["host_receipt"])
+
+
+@contextmanager
+def delivery_guide(checkout, assignment, directory):
+    relative = ".jal-harness-task.md"
+    guide = checkout / relative
+    database = store.database_path(checkout)
+    with attempt_lock(database, "native-delivery-guide", wait=True):
+        if (guide.is_symlink() or guide.exists() or
+                changes.git(checkout, "ls-files", "--", relative)):
+            raise ValueError("delivery_task_guide_conflict")
+        if changes.git(checkout, "rev-parse", "HEAD").decode().strip() != assignment["base_sha"]:
+            raise ValueError("delivery_head_changed")
+
+        def ignored():
+            result = changes.git_result(checkout, "check-ignore", "-q", "--no-index", "--", relative)
+            if result.returncode not in (0, 1):
+                raise ValueError("delivery_task_guide_exclusion_unconfirmed")
+            return result.returncode == 0
+
+        if not ignored():
+            exclude = store.common_directory(checkout) / "info/exclude"
+            if exclude.resolve() != exclude:
+                raise ValueError("delivery_task_guide_exclusion_unconfirmed")
+            exclude.parent.mkdir(exist_ok=True)
+            with exclude.open("ab") as output:
+                output.write(b"\n/.jal-harness-task.md\n")
+            if not ignored():
+                raise ValueError("delivery_task_guide_exclusion_unconfirmed")
+
+        guidance = assignment.get("knowledge", {}).get("guidance", {})
+        details = ["# JalHarness 작업 지시서", "형식 버전 1",
+                   f"작업 ID {assignment['task_id']} | 목표 ID {assignment['goal_id']} | 역할 {assignment['role']} | 자율형",
+                   f"워크트리 {checkout}", f"브랜치 {assignment['delivery_branch']} | HEAD {assignment['base_sha']}",
+                   f"배정자 {assignment['lead_id']} | 작업자 {assignment['worker_id']}",
+                   f"시도 {assignment['attempt_id']} | 세대 {assignment['generation']}",
+                   "편집 범위 " + json.dumps(assignment["scope"], ensure_ascii=False),
+                   f"질문 및 결과 경로 {directory / 'result.json'}",
+                   "결과는 표준 출력의 JSON으로 전달합니다. 보류 시 outcome을 blocked로 하고 output에 질문을 남기세요. 호스트가 결과 파일을 기록합니다.",
+                   "이 지시서와 작업 checkout의 AGENTS.md가 있으면 읽고 배정 JSON과 대조하세요.",
+                   "다음 지침의 본문은 배정 JSON의 knowledge.guidance에 있습니다. " + ", ".join(guidance)]
+        content = ("\n".join(details) + "\n").encode("utf-8")
+        with guide.open("xb") as output:
+            output.write(content)
+        try:
+            if guide.read_bytes() != content or not ignored():
+                raise ValueError("delivery_task_guide_unconfirmed")
+            yield
+        finally:
+            if guide.is_symlink() or not guide.is_file() or guide.read_bytes() != content:
+                raise ValueError("delivery_task_guide_changed")
+            if changes.git(checkout, "ls-files", "--", relative):
+                raise ValueError("delivery_task_guide_staged")
+            guide.unlink()
+
+
+def message_array(**properties):
+    return {"type": "array", "items": {"type": "object", "properties": properties,
+                                        "required": list(properties)}}
+
+
+STRING = {"type": "string", "minLength": 1}
+STRINGS = {"type": "array", "items": STRING}
+NOTE_RESPONSES = message_array(note_id=STRING, body=STRING, evidence_ref=STRING)
+NOTE_RESPONSES["items"]["properties"]["affected_keys"] = STRINGS
+
 EDIT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -27,21 +117,24 @@ EDIT_SCHEMA = {
         "output": {},
         "evidence_ref": {"type": "string"},
         "files": {"type": "object", "description": "Full updated UTF-8 text by scoped path, null for deletion",
-                  "additionalProperties": {"type": ["string", "null"]}},
+                  "additionalProperties": {"oneOf": [{"type": ["string", "null"]},
+                      {"type": "object", "properties": {"replacements": message_array(old=STRING, new={"type": "string"})},
+                       "required": ["replacements"], "additionalProperties": False}]}},
         "verification": {"type": "object", "properties": {
             "command": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
             "required": ["command"]},
+        "reuse_proposed_files": STRINGS,
         "conflicts": {"type": "array"},
         "risks": {"type": "array", "items": {"type": "string"}},
-        "findings": {"type": "array"},
-        "applied_notes": {"type": "array"},
-        "ignored_notes": {"type": "array"},
+        "findings": message_array(body=STRING, evidence_ref=STRING, recipients=STRINGS),
+        "applied_notes": NOTE_RESPONSES,
+        "ignored_notes": NOTE_RESPONSES,
     },
     "required": ["outcome", "output", "evidence_ref"],
 }
 
 
-def command(family, executable, editing, selected):
+def command(family, executable, editing, selected, *, reporting=False):
     if family == "codex":
         argv = [executable, "exec", "--json", "--sandbox", "workspace-write" if editing else "read-only"]
         if selected.get("effort"):
@@ -49,7 +142,7 @@ def command(family, executable, editing, selected):
     else:
         argv = [executable, "-p", "--output-format", "json", "--permission-mode", "dontAsk",
                 "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"]
-        if editing:
+        if reporting or editing:
             argv += ["--json-schema", json.dumps(EDIT_SCHEMA)]
         if selected.get("effort"):
             argv += ["--effort", selected["effort"]]
@@ -83,7 +176,17 @@ def decode(family, data):
                 raise ValueError("codex_" + event["type"])
     if not isinstance(session, str) or not session or not isinstance(answer, str):
         raise ValueError("missing_cli_result")
-    body = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", answer.strip()))
+    source = re.sub(r"^```(?:json)?\s*|\s*```$", "", answer.strip())
+    try:
+        body = json.loads(source)
+    except json.JSONDecodeError:
+        # 안내 문장 뒤의 완전한 단일 객체만 수용한다.
+        begin = source.find("{")
+        if begin < 0 or "[" in source[:begin]:
+            raise ValueError("invalid_cli_result")
+        body, end = json.JSONDecoder().raw_decode(source, begin)
+        if any(char in source[end:] for char in "{}[]"):
+            raise ValueError("ambiguous_cli_result")
     if not isinstance(body, dict):
         raise ValueError("invalid_cli_result")
     return session, body
@@ -102,6 +205,17 @@ def stage_files(workspace, files, scope):
         mode = indexed.split(b" ", 1)[0].decode() if indexed else "100644"
         if mode not in ("100644", "100755"):
             raise ValueError("unsupported_file_mode")
+        if isinstance(content, dict):
+            edits = content.get("replacements")
+            if set(content) != {"replacements"} or not isinstance(edits, list) or not edits or not indexed:
+                raise ValueError("invalid_replacements")
+            original = indexed.split(None, 2)[1].decode()
+            content = changes.git(workspace, "cat-file", "blob", original).decode("utf8")
+            for edit in edits:
+                if (not isinstance(edit, dict) or set(edit) != {"old", "new"} or not isinstance(edit["old"], str)
+                        or not edit["old"] or not isinstance(edit["new"], str) or content.count(edit["old"]) != 1):
+                    raise ValueError("ambiguous_replacement")
+                content = content.replace(edit["old"], edit["new"], 1)
         if content is None:
             changes.git(workspace, "update-index", "--force-remove", "--", path)
         else:
@@ -110,13 +224,87 @@ def stage_files(workspace, files, scope):
             changes.git(workspace, "update-index", "--add", "--cacheinfo", mode, blob, path)
 
 
+def scoped_patch(workspace, base, scope):
+    # 임시 인덱스에서 새 파일까지 포함한 제안을 만든다. 실제 인덱스는 보존한다.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(changes.git_env(workspace), GIT_INDEX_FILE=str(Path(tmp) / "index"))
+
+        def git(*args):
+            return subprocess.run(["git", "--no-replace-objects", *args], cwd=workspace, env=env,
+                                  capture_output=True, check=True, timeout=60).stdout
+
+        git("read-tree", base)
+        git("add", "-A")
+        names = git("diff", "--cached", "--name-only", "--no-renames", "-z", base)
+        if not workers.within([os.fsdecode(p) for p in names.split(b"\0") if p], scope):
+            raise ValueError("out_of_scope")
+        return git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--cached", base)
+
+
+def preserved_checkout(work, base, scope, report):
+    expected = report.get("proposal_sha256")
+    return (expected and report.get("proposal_index") == changes.git(work, "write-tree").decode().strip()
+            and sha256(scoped_patch(work, base, scope)).hexdigest() == expected)
+
+
+def prior_files(checkout, family, assignment):
+    inputs = assignment.get("inputs", {})
+    if family != "claude" or not inputs.get("proposal_sha256"):
+        return {}
+    directory = native_directory(checkout, [family, "worker", inputs["proposal_attempt"]])
+    path = directory / "proposed-files.json"
+    if Path(inputs["proposal_ref"]) != path or path != path.resolve():
+        raise ValueError("invalid_proposal_path")
+    data = path.read_bytes()
+    if sha256(data).hexdigest() != inputs["proposal_sha256"]:
+        raise ValueError("proposal_changed")
+    return json.loads(data)
+
+
+def selected_files(body, prior):
+    used = body.get("reuse_proposed_files", [])
+    supplied = body.get("files", {})
+    if (not isinstance(used, list) or not all(isinstance(key, str) and key in prior for key in used)
+            or not isinstance(supplied, dict) or set(used).intersection(supplied)):
+        raise ValueError("invalid_proposed_files")
+    return {**{key: prior[key] for key in used}, **supplied}
+
+
 def execute(directory, executable):
     info = orca_host.read(directory / "intent.json")
     family, assignment, planning = info["family"], info["assignment"], info["planning"]
     checkout = Path.cwd()
     editing = bool(assignment.get("scope")) and not planning
     workspace = checkout
-    if editing:
+    direct = assignment.get("delivery_worktree")
+    if direct and (workspace.resolve() != Path(direct).resolve() or
+                   changes.git(checkout, "branch", "--show-current").decode().strip() != assignment["delivery_branch"]):
+        raise ValueError("delivery_checkout_mismatch")
+    if editing and direct and changes.git(checkout, "status", "--porcelain"):
+        if family != "codex" or not preserved_checkout(checkout, assignment["base_sha"], assignment["scope"],
+                                                        assignment.get("inputs", {})):
+            raise ValueError("dirty_delivery_checkout")
+    proposals = prior_files(checkout, family, assignment) if editing else {}
+    verified_text = {}
+    if direct and not planning and not editing and assignment["role"] == "accept":
+        head = assignment["base_sha"]
+        if changes.git(checkout, "rev-parse", "HEAD").decode().strip() != head:
+            raise ValueError("delivery_head_changed")
+        for predecessor, prior in assignment.get("delivery_text_checks", {}).items():
+            argv = prior["command"]
+            if not argv or argv[0] not in review_units.TEXT_CHECKS or prior["head_sha"] != head:
+                raise ValueError("invalid_delivery_text_check")
+            sealed = assignment.get("delivery_text_check_hashes", {}).get(predecessor)
+            if sealed is None:
+                receipt = review_units.verify_text(checkout, head, argv)
+            else:
+                if sealed != store.receipt_digest(prior) or prior.get("exit_code") != 0:
+                    raise ValueError("delivery_text_check_changed")
+                receipt = prior
+            if receipt != prior:
+                raise ValueError("delivery_text_check_changed")
+            verified_text[predecessor] = receipt
+    if editing and not direct:
         if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", assignment["base_sha"]):
             raise ValueError("invalid_base_sha")
         workspace = directory / "workspace"
@@ -127,7 +315,18 @@ def execute(directory, executable):
             if not identity.returncode:
                 changes.git(workspace, "config", field, identity.stdout.decode().strip())
         (directory / "checkout.txt").write_text(str(checkout), encoding="utf8")
-    instruction = orca_host.PLAN if planning else "\n".join(line for line in orca_host.WORK.splitlines()
+        inputs = assignment.get("inputs", {})
+        if family == "codex" and inputs.get("proposal_sha256"):
+            previous = native_directory(checkout, [family, "worker", inputs["proposal_attempt"]]) / "proposal.patch"
+            if previous.resolve() != previous or previous != Path(inputs["proposal_ref"]):
+                raise ValueError("invalid_proposal_path")
+            patch = previous.read_bytes()
+            if sha256(patch).hexdigest() != inputs["proposal_sha256"]:
+                raise ValueError("proposal_changed")
+            if patch:
+                subprocess.run(["git", "apply", "--index", "--binary", "-"], cwd=workspace,
+                               env=changes.git_env(workspace), input=patch, check=True, capture_output=True)
+    instruction = orca_host.plan_prompt(assignment) if planning else "\n".join(line for line in orca_host.WORK.splitlines()
                     if "Orca" not in line and "result_sha" not in line)
     instruction += (
         "\nThe host verifies edits independently against the committed Git blobs. Plan exact UTF-8 "
@@ -151,11 +350,25 @@ def execute(directory, executable):
             'in output. Delegated verification is part of normal completion. Report genuine unresolved '
             'conflicts. Do not claim the check has run. Do not commit.')
         if family == "claude":
-            instruction += '\nReturn files as an object mapping scoped paths to full UTF-8 contents or null for deletion.'
+            instruction += '\nReturn files as an object mapping scoped paths to full UTF-8 contents or null for deletion. For partial edits use {"replacements":[{"old":"unique old text","new":"new text"}]} as the path value.'
+    if proposals:
+        assignment = dict(assignment, previous_proposed_files=proposals)
+        instruction += ("\nReview previous_proposed_files against inputs.lead_decisions. Return the paths to retain "
+                        "in reuse_proposed_files. Return new or modified proposals in files.")
+    if direct:
+        instruction += "\n작업 루트 .jal-harness-task.md를 먼저 열고 배정 JSON의 역할·경로·브랜치·범위를 대조하세요."
+    if verified_text:
+        assignment = dict(assignment, delivery_text_checks=verified_text)
+        instruction += (
+            "\nThe host confirmed delivery_text_checks for this exact base_sha. "
+            "Use the exit codes and content digests as execution evidence. "
+            "jal-check-text and jal-check-utf8-exact are host builtins. Do not invoke them as shell commands. "
+            "Independently assess the receipt and the remaining acceptance criteria.")
     prompt = instruction + "\nReturn only a JSON object.\n" + json.dumps(assignment, ensure_ascii=False)
     stdout = directory / "stdout.log"
-    with stdout.open("wb") as out, (directory / "stderr.log").open("wb") as err:
-        run = subprocess.run(command(family, executable, editing, assignment.get("requested", {})),
+    with (delivery_guide(checkout, assignment, directory) if direct else nullcontext(),
+          stdout.open("wb") as out, (directory / "stderr.log").open("wb") as err):
+        run = subprocess.run(command(family, executable, editing, assignment.get("requested", {}), reporting=not planning),
                              input=prompt.encode(), cwd=workspace, stdout=out, stderr=err,
                              timeout=600 if planning else 3600)
     if run.returncode:
@@ -168,6 +381,24 @@ def execute(directory, executable):
     fields = ("outcome", "output", "evidence_ref", "findings", "applied_notes", "ignored_notes",
               "conflicts", "verification", "risks")
     result = {k: body[k] for k in fields if k in body}
+    if editing and (body.get("conflicts") or body.get("outcome") == "blocked"):
+        # 판단 전 원본 제안과 편집 내용을 보존하고 재개 시 같은 자료를 전달한다.
+        if family == "claude" and (body.get("files") or body.get("reuse_proposed_files")):
+            proposal = directory / "proposed-files.json"
+            save(proposal, selected_files(body, proposals))
+            result["proposal_ref"] = str(proposal)
+            result["proposal_sha256"] = sha256(proposal.read_bytes()).hexdigest()
+        else:
+            result["proposal_ref"] = str(stdout)
+        if family == "codex":
+            patch = scoped_patch(workspace, assignment["base_sha"], assignment["scope"])
+            proposal = directory / "proposal.patch"
+            proposal.write_bytes(patch)
+            result["proposal_ref"] = str(proposal)
+            result["proposal_sha256"] = sha256(patch).hexdigest()
+            result["proposal_index"] = changes.git(workspace, "write-tree").decode().strip()
+    if verified_text:
+        result["delivery_text_checks"] = verified_text
     if (body.get("outcome") not in ("completed", "blocked") or "output" not in body
             or not isinstance(body.get("evidence_ref"), str) or not body["evidence_ref"].strip()):
         raise ValueError("invalid_worker_report")
@@ -177,10 +408,31 @@ def execute(directory, executable):
         if not isinstance(argv, list) or not argv or not argv[0] or not all(isinstance(v, str) for v in argv):
             raise ValueError("missing_verification_command")
         if family == "claude":
-            stage_files(workspace, body.get("files"), assignment["scope"])
-        result["result_sha"] = codex_host.finish_edit(directory, assignment, staged=family == "claude")
-        result["verification"] = review_units.verify(checkout, result["result_sha"], [argv])[0]
-    return dict(result, status="completed", session_id=session)
+            stage_files(workspace, selected_files(body, proposals), assignment["scope"])
+        if direct:
+            if (changes.git(checkout, "branch", "--show-current").decode().strip() != assignment["delivery_branch"] or
+                    changes.git(checkout, "rev-parse", "HEAD").decode().strip() != assignment["base_sha"]):
+                raise ValueError("delivery_head_changed")
+            if family != "claude":
+                changes.git(checkout, "add", "-A")
+            paths = changes.git(checkout, "diff", "--cached", "--no-renames", "--name-only", "-z").split(b"\0")
+            changed = [p.decode() for p in paths if p]
+            if not changed or not workers.within(changed, assignment["scope"]):
+                raise ValueError("out_of_scope")
+            changes.git(checkout, "commit", "-m", assignment["name"])
+            if family == "claude":
+                for relative in changed:
+                    if changes.git(checkout, "--literal-pathspecs", "ls-files", "--", relative):
+                        changes.git(checkout, "--literal-pathspecs", "restore", "--worktree", "--", relative)
+                    else:
+                        (workspace / relative).unlink(missing_ok=True)
+            result["result_sha"] = changes.git(checkout, "rev-parse", "HEAD").decode().strip()
+            result.update(worktree=str(workspace), branch=assignment["delivery_branch"])
+        else:
+            result["result_sha"] = codex_host.finish_edit(directory, assignment, staged=family == "claude")
+        result["verification"] = review_units.verify(checkout, result["result_sha"], [argv],
+                                                   owner=assignment["goal_id"] if direct else None)[0]
+    return dict(result, status="completed", session_id=session, receipt_dir=str(directory))
 
 
 def supervise(directory, executable):
@@ -207,9 +459,9 @@ def call(checkout, packet, family):
     planning = action == "plan"
     assignment = packet if planning else packet["assignment"]
     key = [family, "plan", packet["goal_id"]] if planning else [family, "worker", packet["launch_key"]]
-    directory = store.database_path(checkout).parent / "jal-goal-native" / sha256(json.dumps(key).encode()).hexdigest()
-    if directory.resolve() != directory:
-        raise ValueError("storage_path_redirected")
+    if planning and packet.get("delivery_plan"):
+        key.extend(("delivery-v2", packet["plan_attempt"]))
+    directory = native_directory(checkout, key)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     intent = directory / "intent.json"
     receipt = directory / "result.json"

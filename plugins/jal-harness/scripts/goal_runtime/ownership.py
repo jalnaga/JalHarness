@@ -1,6 +1,7 @@
 """기존 잠금 아래 소유권 정본을 SQL로 옮기고 호환 CLI에 같은 상태를 제공한다."""
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 from . import store, workers
@@ -13,6 +14,14 @@ DATABASE = "jal-harness-goals.sqlite3"
 
 def migrated(document):
     return document.get("schema_version") == 2 and document.get("authority") == "goal_sql"
+
+
+def advise_migration(common):
+    path = common / REGISTRY
+    if path.is_file() and json.loads(path.read_bytes()).get("schema_version") == 1:
+        print("ownership_migration_required: 편집 작업을 시작하려면 기준 checkout에서 "
+              "project-workflow.py ownership-migrate <base> 미리보기를 확인하고 적용하세요.",
+              file=sys.stderr, flush=True)
 
 
 def check_legacy_start(common, scope):
@@ -70,8 +79,18 @@ def guard_claim(db, common, checkout, request):
         registry = json.loads(row[0])
     elif registry.get("schema_version") != 1:
         raise GoalError("unknown_ownership")
-    elif request["scope"]:
-        raise GoalError("ownership_migration_required")
+    if request["scope"]:
+        from .delivery import read, ensure_work
+        delivery = read(db, request["goal_id"])
+        if delivery and Path(checkout).resolve() == Path(delivery["worktree"]):
+            ensure_work(delivery)
+            owner = next((t for t in registry["tasks"] if t["task_id"] == delivery["task"]), None)
+            if (owner and owner["coordinator"] == delivery["lead"] and owner["worktree"] == delivery["worktree"]
+                    and owner["branch"] == delivery["feature_branch"] and workers.within(request["scope"], owner["scopes"])
+                    and not any(workers.overlaps(t["scopes"], request["scope"]) for t in registry["tasks"] if t != owner)):
+                return
+        if not migrated(json.loads(path.read_bytes())):
+            raise GoalError("ownership_migration_required")
     if any(workers.overlaps(task["scopes"], request["scope"]) for task in registry["tasks"]):
         raise GoalError("ownership_conflict")
 

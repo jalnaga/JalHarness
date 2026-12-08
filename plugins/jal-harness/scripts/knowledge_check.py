@@ -25,7 +25,7 @@ LOG = BUNDLE + "/log.md"
 INBOX = ".ai_planning/knowledge/inbox.md"
 INBOX_ROOT = ".ai_planning/knowledge/inbox"
 CHECKS = ("okf", "bundle", "scope", "history", "metadata", "candidate_link", "link", "review")
-DECISIONS = ("accepted", "held", "rejected", "duplicate")
+DECISIONS = ("accepted", "held", "rejected", "duplicate", "revision_requested")
 CANDIDATE_ID = re.compile(r"jal-harness:([a-z][a-z0-9-]*):([0-9a-f]{64})")
 # submission-status의 독립 토큰 경계와 같은 규칙
 TOKEN_BOUNDARY_BEFORE = r"(?<![A-Za-z0-9_:-])"
@@ -429,6 +429,14 @@ class Checker:
             elif candidate.get("project_id") != project_id:
                 self.fail("bundle", candidate_path,
                           f"후보 project_id({candidate.get('project_id')!r})가 상위 디렉터리 이름({project_id})과 다릅니다.")
+            if isinstance(candidate, dict) and "note_id" in candidate:
+                note_id = candidate.get("note_id")
+                version = candidate.get("version")
+                if (not isinstance(note_id, str) or not re.fullmatch(r"[a-f0-9]{32}", note_id)
+                        or type(version) is not int or version < 1
+                        or (any(key in candidate for key in ("lead", "task", "confirmed_at"))
+                            and not all(nonempty_text(candidate.get(key)) for key in ("lead", "task", "confirmed_at")))):
+                    self.fail("bundle", candidate_path, "리드 노트의 ID·버전 또는 출처 정보가 올바르지 않습니다.")
         manifest = None
         raw = self.read_bytes(manifest_path)
         if raw is None:
@@ -769,6 +777,17 @@ class Checker:
                 self.fail("candidate_link", None,
                           f"후보 ID 형식이 올바르지 않습니다: {identity!r}. {ID_CONTRACT}")
                 continue
+            bundle = f"{INBOX_ROOT}/{match.group(1)}/{match.group(2)}/candidate.json"
+            prefix = bundle.rsplit("/", 1)[0] + "/"
+            raw = self.read_bytes(bundle) if bundle in self.changed else None
+            # 후보 PR의 도입 diff는 승격 문서 없이 노트 묶음 자체를 검사한다.
+            if raw and all(path.startswith(prefix) for path in self.changed):
+                try:
+                    note = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    note = None
+                if isinstance(note, dict) and note.get("note_id") and sha256(raw) == match.group(2):
+                    continue
             if not any(identity in self.sources_of(relative) for relative in self.concepts):
                 self.fail("candidate_link", None,
                           f"정식 concept의 frontmatter sources에 후보 ID가 없습니다: {identity}. {ID_CONTRACT} "
@@ -776,7 +795,6 @@ class Checker:
             if not has_token(self.log_text, identity):
                 self.fail("candidate_link", LOG,
                           f"log.md에 후보 ID가 없습니다: {identity}. {ID_CONTRACT} 승격 항목에 같은 ID를 적으세요.")
-            bundle = f"{INBOX_ROOT}/{match.group(1)}/{match.group(2)}/candidate.json"
             if not self.path(bundle).is_file():
                 self.warn("candidate_link", bundle,
                           f"현재 트리에 후보 묶음이 없습니다: {identity}. 후보 PR이 아직 병합되지 않았다면 원격 PR head에서 묶음을 대조하세요.")

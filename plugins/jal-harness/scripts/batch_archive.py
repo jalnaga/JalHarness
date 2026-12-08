@@ -79,7 +79,7 @@ class BatchArchive:
             self.tasks.fail(f'{name}: 다른 묶음에 배정되었습니다.')
         if not self.batch and self.stage == 'integrate' and archive['state'] in ('submission_pending', 'cleanup_pending'):
             self.tasks.fail(f'{name}: 게시 후에는 recover로 실제 제품 게시 상태를 확인하세요.')
-        if self.args.actor != task.get('workers', {}).get(role):
+        if self.args.actor != self.tasks.stage_actor(task, role, self.policy):
             self.tasks.fail(f'{name}: 배정된 {role} 세션을 확인하세요.')
         if archive.get('verify_command') != self.argv:
             self.tasks.fail(f'{name}: 인수 시 검증 명령과 다릅니다.')
@@ -115,7 +115,12 @@ class BatchArchive:
                     self.tasks.check_pinned(self.tasks.candidate_context(self.base, self.origin), knowledge, items)
         elif archive['state'] != 'cleanup_pending' or checkout or self.tip(ref) not in (None, source):
             self.tasks.fail(f'{name}: 작업 자원 상태를 확인할 수 없습니다.')
-        return dict(source=source, worktree=task['worktree'], ref=ref, workers=task['workers'],
+        workers = dict(task['workers'])
+        for stage in ('integrate', 'verify', 'publish'):
+            actor = self.tasks.stage_actor(task, stage, self.policy)
+            if actor:
+                workers.setdefault(stage, actor)
+        return dict(source=source, worktree=task['worktree'], ref=ref, workers=workers,
                     parent=task.get('parent_task'))
 
     def cleanup_order(self):
@@ -245,6 +250,17 @@ class BatchArchive:
                 receipts[field] = proof
             elif self.batch.get('verifying'):
                 receipts['verification'] = self.evidence(self.args.verification_evidence, '중단된 독립 검증', self.head)
+        if self.args.reverify and (self.stage != 'verify' or self.batch.get('published')):
+            t.fail('게시 전 verify 단계에서만 재검증할 수 있습니다.')
+        if self.stage == 'verify' and not self.batch.get('verification') and 'verification' not in receipts:
+            key = t.verification_key(self.base, self.argv, self.head)
+            if key['reusable'] and not self.args.reverify:
+                for name in self.ids:
+                    accepted = rows[name]['archive']
+                    if accepted['source'] == self.head and accepted.get('accept_verification') == dict(key, exit_code=0):
+                        receipts['verification'] = dict(actor=self.args.actor, head=self.head, argv=self.argv,
+                                                        result='passed', reused_from=name, tree=key['tree'])
+                        break
         if self.stage == 'publish' and not self.batch.get('verification'):
             t.fail('최종 HEAD의 독립 검증과 사용자 UAT가 필요합니다.')
         if self.stage == 'publish' and self.origin and self.batch.get('published') and self.remote != final:
@@ -314,6 +330,7 @@ class BatchArchive:
 
     def run(self):
         t = self.tasks
+        self.policy = t.archive_policy()
         rows = self.inspect()
         receipts = self.stage_receipts(rows)
         order = self.cleanup_order()
@@ -323,7 +340,8 @@ class BatchArchive:
                        integration_branch=self.branch, integration_head=self.shared, integration_worktree=str(self.work or ''),
                        keep_integration_branch=True, default=self.default, head=self.head, origin=self.origin,
                        remote_head=self.remote, receipts=receipts, archive=self.batch, cleanup_order=order,
-                       member_plans=plans, verify_command=self.argv)
+                       member_plans=plans, verify_command=self.argv, session_policy=self.policy,
+                       reverify=self.args.reverify)
         if not self.api.require_apply(self.args, self.api.preview('archive-batch', details)):
             return
         if not self.batch:
@@ -344,7 +362,8 @@ class BatchArchive:
                 t.save(self.data)
             return
         if self.stage in ('verify', 'recover'):
-            if not self.batch.get('verification') and 'verification' not in receipts and self.stage == 'verify':
+            if (not self.batch.get('verification') or self.args.reverify) and 'verification' not in receipts and self.stage == 'verify':
+                self.batch.pop('verification', None)
                 self.batch['verifying'] = dict(actor=self.args.actor, head=final)
                 t.save(self.data)
                 try:

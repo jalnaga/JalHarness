@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from . import workers, host, changes, validation, knowledge_review
-from .plan import GoalError, plan_graph, validate
+from .plan import DELIVERY_PLAN_HOSTS, GoalError, plan_graph, validate, validate_delivery_plan
 
 
 SCHEMA_VERSION = 1
@@ -301,12 +301,15 @@ def mutate(db, operation, request, checkout=None):
                 "plan.revise", "task.claim", "task.handoff", "criterion.report", "goal.close"):
             raise GoalError("goal_closed")
         if operation == "plan.revise":
-            if state["revision"] == 1 and state["lead_generation"] == 1:
-                state["lead"] = request["actor"]
+            if state.get("planning_pending") and state["revision"] == 1 and state["lead_generation"] == 1:
+                # 기존 goal.run 기록도 처음 목표를 연 리드의 소유권으로 복구한다.
+                state["lead"] = state["owner"]
             workers.require_lead(state, request)
             if state["revision"] != request["expected_revision"]:
                 raise GoalError("revision_conflict")
             unresolved = plan_graph(request["tasks"], request["dependencies"])
+            if state.get("delivery_worktree") and state.get("run_host") in DELIVERY_PLAN_HOSTS:
+                validate_delivery_plan(request["tasks"], request["dependencies"])
             planned_at = state.get("task_planned_at", {})
             before = {row["task_id"]: row for row in state["tasks"]}
             changed_at = workers.now()
@@ -353,6 +356,10 @@ def mutate(db, operation, request, checkout=None):
         else:
             result = workers.mutate(state, operation, request, project_attempts(db))
     return append_event(db, operation, request, state, result)
+
+
+def receipt_digest(receipt):
+    return sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
 
 
 def launch(path, checkout, operation, req):
@@ -402,6 +409,30 @@ def launch(path, checkout, operation, req):
                          finished_survey=current.get(t["task_id"], {}).get("survey_finished", False))
                     for t in state["tasks"] if t["task_id"] != a["task_id"] and t["status"] != "cancelled"]
             packet["assignment"].update(goal_id=state["goal_id"], project_id=state["project_id"])
+            if state.get("delivery_worktree"):
+                from .delivery import read, ensure_work
+                delivery = read(db, state["goal_id"])
+                if not delivery or ensure_work(delivery) != Path(checkout).resolve():
+                    raise GoalError("delivery_checkout_mismatch")
+                packet["assignment"].update(delivery_worktree=delivery["worktree"], delivery_branch=delivery["feature_branch"],
+                                            project_id=delivery["project"], lead_id=delivery["lead"])
+                if a["role"] == "accept" and state.get("run_host") in ("claude", "codex"):
+                    from .review_units import TEXT_CHECKS
+
+                    current = workers.latest(state)
+                    checks = {}
+                    for predecessor in a["prior_evidence"]:
+                        predecessor_attempt = current.get(predecessor, {})
+                        check_receipt = predecessor_attempt.get("host_receipt", {}).get("verification")
+                        if (predecessor_attempt.get("status") == "completed" and isinstance(check_receipt, dict)
+                                and check_receipt.get("head_sha") == a["base_sha"] and check_receipt.get("exit_code") == 0
+                                and isinstance(check_receipt.get("command"), list) and check_receipt["command"]
+                                and check_receipt["command"][0] in TEXT_CHECKS):
+                            checks[predecessor] = check_receipt
+                    if checks:
+                        packet["assignment"]["delivery_text_checks"] = checks
+                        packet["assignment"]["delivery_text_check_hashes"] = {
+                            key: receipt_digest(receipt) for key, receipt in checks.items()}
             # 응답 이전에 중단된 호출도 같은 키·본문으로만 대조할 수 있다.
             outstanding = a.setdefault("host_requests", {})
             old = outstanding.get(req["operation_id"])
@@ -448,15 +479,21 @@ def launch(path, checkout, operation, req):
                     and session and observed == a["host_receipt"]):
                 if observed.get("survey_finished") is True:
                     a["survey_finished"] = True
+                a.pop("message_warning", None)
                 result = append_event(db, event, observation, state, result)
+                db.execute("SAVEPOINT report_messages")
                 try:
                     record_messages(db, state, a, observed)
                 except (GoalError, KeyError, TypeError) as exc:
+                    db.execute("ROLLBACK TO report_messages")
                     updated = current_state(db, req["goal_id"])
                     failed = workers.attempt_for(updated, req, active=False)
-                    failed["message_error"] = str(exc)
-                    append_event(db, "worker.message_conflict", dict(req, operation_id=str(uuid4())),
-                                 updated, {"attempt_id": a["attempt_id"], "reason": str(exc)})
+                    failed["message_warning"] = str(exc)
+                    append_event(db, "worker.message_warning", dict(req, operation_id=str(uuid4())),
+                                 updated, {"attempt_id": a["attempt_id"], "reason": str(exc),
+                                           "evidence_ref": observed.get("evidence_ref")})
+                finally:
+                    db.execute("RELEASE report_messages")
                 return result
             return append_event(db, event, observation, state, result)
 
@@ -508,6 +545,9 @@ def dependency_state(path, checkout, operation, request):
 
 
 def execute(checkout, operation, request):
+    if operation == "goal.decide":
+        workers.validate("decision.resolve", request)
+        return execute(checkout, "decision.resolve", request)
     if operation == "goal.run":
         from .flow import run
         return run(checkout, request)

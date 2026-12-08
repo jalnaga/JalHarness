@@ -4,8 +4,10 @@ from functools import lru_cache
 from threading import Lock
 import json
 from pathlib import Path
+import re
 
 from . import store, workers, knowledge_review
+from .knowledge import strings
 from .plan import GoalError
 
 ASSETS = Path(__file__).with_name("dashboard_assets")
@@ -271,3 +273,77 @@ def sql_view(db, goal, cursor, after=0, anchor=None):
                 merged_pr_count=prs, note_count=notes, **review,
                 notes=[dict(note_id=n["note_id"], body=knowledge_review.public_text(n["body"], restricted))
                        for n in state.get("notes", [])])
+
+
+def note_times(db, goal):
+    rows = db.execute("SELECT metadata FROM events WHERE goal_id=? AND kind='note.publish'", (goal,))
+    times = {}
+    for row in rows:
+        event = json.loads(row[0])
+        identifier = event.get("result", {}).get("note_id")
+        if identifier:
+            times[identifier] = event.get("occurred_at")
+    return times
+
+
+def public_note_text(value, restricted=()):
+    if not isinstance(value, str) or not value:
+        return None
+    return knowledge_review.public_response(value, restricted).replace("응답 등록 · 열람 제한", "내용 열람 제한")
+
+
+def public_pr_url(value):
+    if isinstance(value, str) and re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/pull/[1-9]\d*", value):
+        return value
+
+
+def public_note(note, restricted=()):
+    content = note.get("knowledge") or {}
+    restricted = set(restricted) | set(content.get("evidence_files", []))
+    result = {k: note[k] for k in ("note_id", "version", "status", "candidate_id", "source_commit",
+              "submission_commit", "confirmed_at", "submitted_at", "review_status", "lead") if k in note}
+    result.update(url=public_pr_url(note.get("url")),
+                  validation=content.get("validation") or note.get("validation_status"),
+                  **{k: public_note_text(content.get(k), restricted) for k in ("observation", "conditions", "limitations")})
+    return result
+
+
+def catalog(db, central=None):
+    from .portfolio import records
+    if db is None:
+        return dict(goals=["FBX-01"], work=[], portfolios=[])
+    goals = [r[0] for r in db.execute("SELECT goal_id FROM events GROUP BY goal_id ORDER BY MIN(rowid)")]
+    work = []
+    restrictions = {}
+    for goal in goals:
+        state = store.snapshot(db, goal)
+        restricted = knowledge_review.restricted_references(state)
+        for observation in state.get("observations", []):
+            restricted.update(filter(None, strings(observation.get("restricted_evidence", []))))
+        restrictions[goal] = restricted
+        times = note_times(db, goal) if state.get("notes") else {}
+        notes = [dict(note_id=n["note_id"], actor=n.get("actor"), time=n.get("created_at") or times.get(n["note_id"]),
+                      body=public_note_text(n["body"], restricted)) for n in state.get("notes", [])]
+        work.append(dict(goal_id=goal, title=state["title"], lead=state.get("lead"), base=state["target_ref"],
+                         worker_notes=notes, status=state.get("status"), changes=[
+                             {k: change.get(k) for k in ("repository", "pr_id", "merge_sha", "status")}
+                             for change in state.get("changes", [])]))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone():
+        from .delivery import projection
+        deliveries = {row[0]: json.loads(row[1]) for row in db.execute("SELECT task,document FROM deliveries")}
+        for item in work:
+            record = deliveries.get(item["goal_id"])
+            if record:
+                row = projection(record)
+                item["delivery"] = {k: row[k] for k in ("feature_branch", "target_branch", "lead", "product_pr",
+                    "head_sha", "base_sha", "merge_sha", "status", "note_id", "version", "submission_status",
+                    "verified_sha", "verified_by", "retry_stage", "cleanup", "publish_product",
+                    "repository", "note_decision", "accepted_sha", "target_sha") if k in row}
+                note = record.get("note") or row.get("completion_note") or {}
+                item["delivery"]["completion_note"] = public_note(note, restrictions[item["goal_id"]])
+                proof = row.get("verification_evidence") or {}
+                item["delivery"]["verification_evidence"] = {k: proof[k] for k in ("sha", "exit_code") if k in proof}
+    rows = records(db, central) if central else []
+    for item in rows:
+        item["_restricted"] = restrictions.get(item["owner_goal_id"], set())
+    return dict(goals=goals, work=work, portfolios=rows)

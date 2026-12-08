@@ -7,6 +7,36 @@ class GoalError(ValueError):
     """CLI 응답으로 전달할 도메인 오류 코드."""
 
 
+DELIVERY_TEST_ROLES = ("tester", "test")
+DELIVERY_PLAN_HOSTS = ("claude", "codex", "orca")
+
+
+def validate_delivery_plan(tasks, edges):
+    from .workers import overlaps
+
+    active = [task for task in tasks if task["status"] != "cancelled"]
+    parents = {task["task_id"]: set() for task in active}
+    for edge in edges:
+        before, after = edge["predecessor"], edge["successor"]
+        if before in parents and after in parents:
+            parents[after].add(before)
+
+    def precedes(before, after):
+        return before in parents[after] or any(precedes(before, parent) for parent in parents[after])
+
+    for task in active:
+        role, scope = task.get("role"), task["scope"]
+        if (role not in ("research", "implement", "accept", *DELIVERY_TEST_ROLES)
+                or (role in ("research", "accept") and scope) or (role == "implement" and not scope)):
+            raise GoalError("invalid_delivery_role")
+        if role != "implement":
+            continue
+        key = task["task_id"]
+        testers = [row for row in active if row.get("role") in DELIVERY_TEST_ROLES and precedes(row["task_id"], key)]
+        if any(overlaps(row["scope"], scope) for row in testers):
+            raise GoalError("overlapping_protected_tests")
+
+
 def fields(value, required, optional=()):
     if not isinstance(value, dict):
         raise GoalError("invalid_request")

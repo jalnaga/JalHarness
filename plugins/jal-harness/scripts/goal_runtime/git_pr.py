@@ -54,9 +54,7 @@ def observe(checkout, packet):
         occupied = changes.git(repo, "worktree", "list", "--porcelain", "-z").split(b"\0")
         if b"branch " + base.encode() in occupied:
             return dict(row, status="rejected", mutation_started=False, reason="target_checked_out")
-        result = subprocess.run(["git", "--no-replace-objects", "-C", repo, "merge-tree", "--write-tree",
-                                 row["base_sha"], row["head_sha"]], env=changes.git_env(),
-                                capture_output=True, timeout=30)
+        result = changes.git_result(repo, "merge-tree", "--write-tree", row["base_sha"], row["head_sha"])
         if result.returncode == 1:
             return dict(row, status="rejected", mutation_started=False, reason="merge_conflict",
                         merge_tree_exit=1)

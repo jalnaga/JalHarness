@@ -14,6 +14,9 @@ from .git_pr import git_input
 from .plan import GoalError
 
 
+TEXT_CHECKS = ("jal-check-text", "jal-check-utf8-exact")
+
+
 def check_refs(checkout, state, item):
     if (changes.tip(checkout, state["target_ref"]) != item["base_sha"] or
             changes.git(checkout, "rev-parse", "--verify", item["local_ref"]).decode().strip() != item["head_sha"]):
@@ -63,10 +66,10 @@ def verify_text(checkout, head, argv):
     return dict(command=argv, head_sha=head, exit_code=0, content_sha256=sha256(content).hexdigest())
 
 
-def verify(checkout, head, commands):
-    if any(argv[0] in ("jal-check-text", "jal-check-utf8-exact") for argv in commands):
-        return [verify_text(checkout, head, argv) if argv[0] in ("jal-check-text", "jal-check-utf8-exact")
-                else verify(checkout, head, [argv])[0] for argv in commands]
+def verify(checkout, head, commands, *, owner=None):
+    if any(argv[0] in TEXT_CHECKS for argv in commands):
+        return [verify_text(checkout, head, argv) if argv[0] in TEXT_CHECKS
+                else verify(checkout, head, [argv], owner=owner)[0] for argv in commands]
     sandbox = shutil.which("codex")
     if not sandbox:
         raise GoalError("review_sandbox_unavailable")
@@ -105,6 +108,9 @@ def verify(checkout, head, commands):
                 raise GoalError(reason + ":" + json.dumps(detail, ensure_ascii=False))
             checks.append(dict(command=argv, exit_code=run.returncode, head_sha=head,
                                stdout_sha256=sha256(run.stdout).hexdigest(), stderr_sha256=sha256(run.stderr).hexdigest()))
+    if owner:
+        for result in checks:
+            result["resource"] = dict(owner=owner, worktree=str(work), head_sha=head, cleanup="removed")
     return checks
 
 
@@ -137,7 +143,18 @@ def prepare(checkout, state, tasks, current):
     for task, contribution in zip(tasks, contributors):
         changes.git(checkout, "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff",
                     contribution["head_sha"], head, "--", *task["scope"])
-    checks = verify(checkout, head, commands)
+    # 설치된 네이티브 호스트가 실제 커밋에서 실행한 영수증만 재사용한다.
+    verified = {}
+    if state.get("run_host") in ("codex", "claude"):
+        for task in tasks:
+            report = current[task["task_id"]]["host_receipt"]
+            receipt = report["verification"]
+            if receipt.get("head_sha") == head == report["result_sha"]:
+                verified[tuple(receipt["command"])] = receipt
+    pending = [argv for argv in commands if tuple(argv) not in verified]
+    if pending:
+        verified.update((tuple(check["command"]), check) for check in verify(checkout, head, pending))
+    checks = [verified[tuple(argv)] for argv in commands]
     risks = risks or ["전체 프로젝트와의 통합 검증 대기"]
     diff = changes.git(checkout, "diff", "--no-ext-diff", "--no-textconv", base, head, "--").decode("utf8", "replace")
     key = sha256(json.dumps([state["goal_id"], unit]).encode()).hexdigest()

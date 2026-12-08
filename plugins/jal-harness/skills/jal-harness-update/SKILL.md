@@ -54,3 +54,5 @@ Version 0.6.7 routes ordinary coordinator requests through goal.run and updates 
 Version 0.6.9 supports standalone goal.run with authenticated Codex and Claude Code CLIs. Preview and apply the managed asset update from 0.6.8 for either role.
 
 Version 0.6.10 adds the jal-harness-dashboard skill to open existing goals and review knowledge candidates from completed goals. Central and project installations can preview and apply the managed asset update from 0.6.9.
+
+Version 0.6.11 updates project and central guidance for fixed leads and coordinators, optional specialist workers, and grouped integration verification. Preview the managed update from 0.6.10 before applying it.

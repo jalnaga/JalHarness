@@ -14,3 +14,5 @@ description: Create a new independent JalHarness project repository with local k
 5. `<plugin-root>/scripts/doctor.sh <project-path>`를 실행하고 프로젝트·중앙 경로, 선택 도메인, snapshot 버전과 남은 커밋 작업을 보고한다.
 
 이 스킬은 요청된 로컬 프로젝트와 중앙 연결을 만든다. 원격 저장소 생성·push·게시·다른 프로젝트 갱신은 별도 승인 범위다.
+
+중앙 연결 시 작업 노트 공유를 사용자가 해당 프로젝트·중앙에 승인했다면 미리보기와 적용에 `--note-policy approved`를 지정한다. 보류는 `--note-policy defer`이며 최초 연결의 기본값이다. 공유 선택은 해당 checkout의 Git 공통 디렉터리에 보존한다. 여러 중앙을 연결했을 때 기본 조회에는 처음 연결한 중앙을 사용하며 다른 중앙은 `--central ID`로 지정한다. 연결 후 `project-workflow.py projects --json`에서 경로와 팀 등록 여부를 확인한다. 팀 등록이 필요하면 `project-register --project <id>` 미리보기와 승인 해시로 중앙 등록부 변경을 준비한다. 게시에는 별도 승인이 필요하다.

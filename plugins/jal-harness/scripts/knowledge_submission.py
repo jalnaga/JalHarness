@@ -19,6 +19,7 @@ OUTBOX = ".ai_planning/knowledge/outbox"
 DISCOVERY = ".jal-harness/submission-discovery.json"
 ARCHIVE = ".jal-harness/submission-archive"
 PR_FIELDS = "number,url,state,title,body,headRefName,headRefOid,baseRefOid,baseRefName,mergedAt,mergeCommit"
+REVIEW_DECISIONS = ("accepted", "held", "rejected", "duplicate", "revision_requested")
 
 
 def sha(data):
@@ -51,7 +52,7 @@ def select_review(reviews, candidate_id, head, fail):
             previous = row["supersedes"]
             if previous is not None and (not isinstance(previous, str) or not previous.strip()):
                 fail("검토 선행 ID 형식이 올바르지 않습니다.")
-            if row.get("decision") not in ("accepted", "held", "rejected", "duplicate"):
+            if row.get("decision") not in REVIEW_DECISIONS:
                 fail("검토 사슬의 결정 형식이 올바르지 않습니다.")
             nodes[identifier] = row
         roots, children = [], {}
@@ -656,21 +657,31 @@ class Submission:
     def source_repository(self, root, source):
         return self.fetch_source(self.project_url, root / "source", source)
 
+    def note_source_advertised(self, repo, source, note_id, version):
+        branches = ("jal-harness/submissions", f"jal-harness/note-sources/{note_id}/{version}")
+        return any(tip and not self.git(repo, "merge-base", "--is-ancestor", source, tip, check=False).returncode
+                   for tip in (self.ref(repo, branch) for branch in branches))
+
     def check_bundle_scope(self, manifest):
         policy = self.load_policy()
         self.scoped(manifest["candidate_path"], policy["candidate_paths"])
         for entry in manifest["evidence_files"]:
             self.scoped(entry["source_path"], policy["evidence_paths"])
 
-    def verified_submission(self, central, pr, candidate, approved_files=None):
+    def verified_submission(self, central, pr, candidate, approved_files=None, *, note_head=None, note_base=None,
+                            public_fallback=False):
         digest = candidate["candidate_sha256"]
         branch = f"jal-harness/submission/{self.targets['project_id']}/{digest}"
-        self.pr_identity(pr, branch=branch, marker=self.identity(digest))
-        if pr["state"] == "CLOSED":
-            return {"status": "closed", "retryable": False, "pr_url": pr["url"], "remote_state": "CLOSED"}
-        head = self.exact_head(central, pr)
-        base = self.full_sha(pr.get("baseRefOid"))
-        self.git(central, "fetch", "origin", base)
+        if note_head is None:
+            self.pr_identity(pr, branch=branch, marker=self.identity(digest))
+            if pr["state"] == "CLOSED":
+                return {"status": "closed", "retryable": False, "pr_url": pr["url"], "remote_state": "CLOSED"}
+            head = self.exact_head(central, pr)
+            base = self.full_sha(pr.get("baseRefOid"))
+            self.git(central, "fetch", "origin", base)
+        else:
+            head = self.full_sha(note_head)
+            base = self.full_sha(note_base)
         marker = self.object(self.regular_blob(central, head, ".jal-harness/central.json"), "중앙 marker")
         if type(marker.get("schema_version")) is not int or marker["schema_version"] != 1 or marker.get("id") != self.targets["central_id"]:
             self.fail("PR head의 중앙 식별자가 다릅니다.")
@@ -684,7 +695,7 @@ class Submission:
             if entry["bundle_path"] != prefix + "/evidence/" + entry["source_path"]:
                 self.fail("근거 사본 경로와 출처 경로가 다릅니다.")
             expected.add(entry["bundle_path"])
-        introduced_from = self.introduction_base(central, pr, head, base)
+        introduced_from = self.introduction_base(central, pr, head, base) if note_head is None else base
         changed = self.git(central, "diff", "--name-only", "--no-renames", "-z", introduced_from, head, binary=True).stdout
         changed = {name for name in changed.split(b"\0") if name}
         if not changed or not changed.issubset(path.encode("utf-8") for path in expected):
@@ -694,11 +705,22 @@ class Submission:
         with self.scratch() as root:
             source = self.full_sha(manifest["source_commit"])
             project = self.source_repository(root, source)
+            if note_head is not None and not self.note_source_advertised(
+                    project, source, candidate["content"]["note_id"], candidate["content"]["version"]):
+                self.fail("note_source_unconfirmed")
             if self.regular_blob(project, source, source_path) != candidate["blobs"][candidate["candidate_path"]]:
                 self.fail("프로젝트 출처 후보 blob이 원본과 다릅니다.")
             for entry in manifest["evidence_files"]:
                 if self.regular_blob(project, source, entry["source_path"]) != candidate["blobs"][entry["source_path"]]:
                     self.fail("프로젝트 출처 근거 blob이 사본과 다릅니다.")
+            if note_head is not None and not public_fallback:
+                refs = self.git(project, "for-each-ref", "--format=%(refname)", "refs/remotes/origin").stdout.splitlines()
+                refs = [ref for ref in refs if not ref.startswith("refs/remotes/origin/jal-harness/")]
+                for entry in candidate["content"]["evidence"]["references"]:
+                    if entry["type"] == "git_commit" and not any(
+                            not self.git(project, "merge-base", "--is-ancestor", self.full_sha(entry["value"]), ref,
+                                         check=False).returncode for ref in refs):
+                        self.fail("evidence_source_unreachable")
         return {"status": "submitted", "pr_url": pr["url"], "remote_state": pr["state"],
                 "head_sha": head, "source_commit": source, "source_path": source_path, "retryable": False, "last_error": None}
 
@@ -848,9 +870,9 @@ class Submission:
             if errors:
                 self.fail("구기록 검증 보류: " + "; ".join(errors))
 
-    def status_candidate(self, central, pr, record):
+    def status_candidate(self, central, pr, record, *, head=None):
         digest = record["candidate_sha256"]
-        head = self.exact_head(central, pr)
+        head = head or self.exact_head(central, pr)
         prefix = f".ai_planning/knowledge/inbox/{self.targets['project_id']}/{digest}"
         data = self.regular_blob(central, head, prefix + "/candidate.json")
         if sha(data) != digest:
@@ -991,70 +1013,130 @@ class Submission:
                 return
             candidate = self.status_candidate(central, pr, record)
             record.update(self.verified_submission(central, pr, candidate, record.get("approved_files")))
-            record.update(review={"decision": "unknown", "reason": "", "remaining": []}, promotions=[],
-                          reflection={"state": "unknown", "documents": []},
-                          application={"state": "unknown", "source": "unknown", "central_commit": None})
-            base = self.git(central, "rev-parse", "refs/remotes/origin/HEAD").stdout.strip()
-            marker = self.object(self.regular_blob(central, base, ".jal-harness/central.json"), "중앙 marker")
-            if marker.get("id") != self.targets["central_id"]:
-                self.fail("중앙 기본 이력의 식별자가 다릅니다.")
-            raw = self.git(central, "show", f"{base}:.ai_planning/knowledge/inbox.md", binary=True, check=False)
-            if raw.returncode:
-                return
-            reviews = []
-            for match in re.finditer(r"<!-- jal-harness-review (.*?) -->", raw.stdout.decode("utf-8")):
-                review = self.object(match.group(1), "중앙 검토")
-                reviews.append(review)
-            review = self.select_review(reviews, record["candidate_id"], record["head_sha"])
-            if review is None:
-                return
-            if review.get("decision") not in ("accepted", "held", "rejected", "duplicate") or not isinstance(review.get("remaining", []), list):
-                self.fail("검토 결정·남은 주장 형식이 올바르지 않습니다.")
-            record["review"] = dict(review, remaining=review.get("remaining", []))
-            documents = {}
-            if review["decision"] == "duplicate":
-                prior = review.get("already_reflected")
-                if isinstance(prior, dict) and review.get("duplicate_of"):
-                    documents = self.reflected_documents(central, prior.get("commit"), prior.get("documents"), record["candidate_id"], base)
-                    record["reflection"] = {"state": "already_reflected", "documents": sorted(documents), "commit": prior["commit"]}
-            elif review["decision"] == "accepted":
-                links = review.get("promotions", [])
-                if not isinstance(links, list):
-                    self.fail("승격 연결 목록 형식이 올바르지 않습니다.")
-                pending = False
-                for link in links:
-                    if not isinstance(link, dict):
-                        self.fail("승격 연결 형식이 올바르지 않습니다.")
-                    promotion = self.view_pr(link.get("pr_url"))
-                    head = self.exact_head(central, promotion)
-                    if head != link.get("head_sha"):
-                        self.fail("승격 PR의 검토 head와 현재 head가 다릅니다.")
-                    members = sorted({(r.get("candidate_id"), r.get("submission_head")) for r in reviews
-                                      if any(isinstance(p, dict) and p.get("pr_url") == link["pr_url"] and p.get("head_sha") == head
-                                             for p in r.get("promotions", []))})
-                    payload = [{"candidate_id": cid, "head_sha": oid} for cid, oid in members]
-                    for member in payload:
-                        self.full_sha(member["head_sha"])
-                    marker = "jal-harness-promotion:" + sha(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
-                    self.pr_identity(promotion, marker=marker)
-                    content = str(promotion.get("title", "")) + "\n" + str(promotion.get("body", ""))
-                    if any(cid not in content for cid, _ in members):
-                        self.fail("승격 PR의 후보 연결이 부족합니다.")
-                    result = {"pr_url": promotion["url"], "state": promotion["state"], "head_sha": head,
-                              "merge_commit": None, "documents": link.get("documents", [])}
-                    if promotion["state"] == "MERGED":
-                        commit = (promotion.get("mergeCommit") or {}).get("oid")
-                        documents.update(self.reflected_documents(central, commit, link.get("documents"), record["candidate_id"], base))
-                        result["merge_commit"] = commit
-                    else:
-                        pending = True
-                    record["promotions"].append(result)
-                if documents:
-                    state = "partial" if review.get("remaining") or pending else "reflected"
-                    record["reflection"] = {"state": state, "documents": sorted(documents)}
-                elif pending:
-                    record["reflection"] = {"state": "pending", "documents": []}
-            record["application"] = self.application(central, documents)
+            self.review_projection(central, record)
+
+    def refresh_note_status(self, record, note):
+        from goal_runtime import delivery_notes, delivery_pr
+
+        self.check_record(record)
+        if note.get("central_remote", self.central_url) != self.central_url:
+            self.fail("note_destination_changed")
+        with self.scratch() as root:
+            central = self.clone(self.central_url, root / "central")
+            route, tip = delivery_notes.central_location(central, self, {"central_id": self.targets["central_id"],
+                                                                        "project": self.targets["project_id"]}, note)
+            if note.get("central_default", route[1]) != route[1]:
+                self.fail("note_central_default_changed")
+            pr = delivery_pr.locate(central, *route, record["pr_number"])
+            if not pr or pr["url"] != record["pr_url"]:
+                self.fail("note_pr_unconfirmed")
+            current = delivery_notes.compare_pull_head(self, central, pr)
+            head = self.full_sha(record["head_sha"])
+            record.update(pr_head_sha=current, remote_state=pr["state"].upper(), superseded=current != head)
+            if current != head and self.git(central, "merge-base", "--is-ancestor", head, current, check=False).returncode:
+                self.fail("note_pr_head_changed")
+            history = delivery_notes.versions(self.project, note["note_id"])
+            known = next((row for row in history if current in (row.get("submission_commit"), row.get("central_head"))), None)
+            if not known:
+                self.fail("note_pr_head_changed")
+            if "JAL_GOAL_PR_HOST_ARGV" not in os.environ:
+                marker = known["candidate_id"]
+                if marker not in (pr.get("title"), pr.get("body")):
+                    self.fail("note_pr_marker_unconfirmed")
+            candidate = self.status_candidate(central, pr, record, head=head)
+            content = candidate["content"]
+            if any(content.get(key) != note[key] for key in ("note_id", "version")):
+                self.fail("note_candidate_identity_mismatch")
+            approved = {"candidate_paths": [record["candidate_path"]],
+                        "candidate_sha256": record["candidate_sha256"],
+                        "evidence_files": note.get("evidence_files", candidate["evidence_files"])}
+            if "evidence_files" not in note:
+                legacy_path = record["candidate_path"].removesuffix("candidate.json") + "note.md"
+                if [entry["path"] for entry in approved["evidence_files"]] != [legacy_path]:
+                    self.fail("note_legacy_evidence_unconfirmed")
+            base = note.get("central_base") or self.git(central, "rev-parse", head + "^1").stdout.strip()
+            verified = self.verified_submission(central, {"state": pr["state"].upper(), "url": pr["url"]}, candidate,
+                                                approved, note_head=head, note_base=base,
+                                                public_fallback=bool(note.get("public_reproduction") or note.get("evidence_approval")))
+            if verified["source_commit"] != record["source_commit"]:
+                self.fail("note_source_commit_mismatch")
+            self.review_projection(central, record)
+            record["review_checked_sha"] = tip
+            state = pr["state"]
+            decision = record["review"]["decision"]
+            if decision == "unknown" and current == head and pr.get("review_decision") == "CHANGES_REQUESTED":
+                decision = "revision_requested"
+                record["review"]["decision"] = decision
+            record["review_status"] = (decision if decision != "unknown" else state if state != "open"
+                                       else "superseded" if current != head else "awaiting_review")
+            if state != "open" and current == head:
+                record["status"] = state
+
+    def review_projection(self, central, record):
+        record.update(review={"decision": "unknown", "reason": "", "remaining": []}, promotions=[],
+                      reflection={"state": "unknown", "documents": []},
+                      application={"state": "unknown", "source": "unknown", "central_commit": None})
+        base = self.git(central, "rev-parse", "refs/remotes/origin/HEAD").stdout.strip()
+        marker = self.object(self.regular_blob(central, base, ".jal-harness/central.json"), "중앙 marker")
+        if marker.get("id") != self.targets["central_id"]:
+            self.fail("중앙 기본 이력의 식별자가 다릅니다.")
+        raw = self.git(central, "show", f"{base}:.ai_planning/knowledge/inbox.md", binary=True, check=False)
+        if raw.returncode:
+            return
+        reviews = []
+        for match in re.finditer(r"<!-- jal-harness-review (.*?) -->", raw.stdout.decode("utf-8")):
+            review = self.object(match.group(1), "중앙 검토")
+            reviews.append(review)
+        review = self.select_review(reviews, record["candidate_id"], record["head_sha"])
+        if review is None:
+            return
+        if review.get("decision") not in REVIEW_DECISIONS or not isinstance(review.get("remaining", []), list):
+            self.fail("검토 결정·남은 주장 형식이 올바르지 않습니다.")
+        record["review"] = dict(review, remaining=review.get("remaining", []))
+        documents = {}
+        if review["decision"] == "duplicate":
+            prior = review.get("already_reflected")
+            if isinstance(prior, dict) and review.get("duplicate_of"):
+                documents = self.reflected_documents(central, prior.get("commit"), prior.get("documents"), record["candidate_id"], base)
+                record["reflection"] = {"state": "already_reflected", "documents": sorted(documents), "commit": prior["commit"]}
+        elif review["decision"] == "accepted":
+            links = review.get("promotions", [])
+            if not isinstance(links, list):
+                self.fail("승격 연결 목록 형식이 올바르지 않습니다.")
+            pending = False
+            for link in links:
+                if not isinstance(link, dict):
+                    self.fail("승격 연결 형식이 올바르지 않습니다.")
+                promotion = self.view_pr(link.get("pr_url"))
+                head = self.exact_head(central, promotion)
+                if head != link.get("head_sha"):
+                    self.fail("승격 PR의 검토 head와 현재 head가 다릅니다.")
+                members = sorted({(r.get("candidate_id"), r.get("submission_head")) for r in reviews
+                                  if any(isinstance(p, dict) and p.get("pr_url") == link["pr_url"] and p.get("head_sha") == head
+                                         for p in r.get("promotions", []))})
+                payload = [{"candidate_id": cid, "head_sha": oid} for cid, oid in members]
+                for member in payload:
+                    self.full_sha(member["head_sha"])
+                marker = "jal-harness-promotion:" + sha(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
+                self.pr_identity(promotion, marker=marker)
+                content = str(promotion.get("title", "")) + "\n" + str(promotion.get("body", ""))
+                if any(cid not in content for cid, _ in members):
+                    self.fail("승격 PR의 후보 연결이 부족합니다.")
+                result = {"pr_url": promotion["url"], "state": promotion["state"], "head_sha": head,
+                          "merge_commit": None, "documents": link.get("documents", [])}
+                if promotion["state"] == "MERGED":
+                    commit = (promotion.get("mergeCommit") or {}).get("oid")
+                    documents.update(self.reflected_documents(central, commit, link.get("documents"), record["candidate_id"], base))
+                    result["merge_commit"] = commit
+                else:
+                    pending = True
+                record["promotions"].append(result)
+            if documents:
+                state = "partial" if review.get("remaining") or pending else "reflected"
+                record["reflection"] = {"state": state, "documents": sorted(documents)}
+            elif pending:
+                record["reflection"] = {"state": "pending", "documents": []}
+        record["application"] = self.application(central, documents)
 
     def status(self):
         if self.args.role == "worker" and self.args.refresh:
@@ -1096,6 +1178,21 @@ class Submission:
                         and record.get("application", {}).get("state") == "applied"
                         and not record.get("review", {}).get("remaining"))
             record["cleanup"] = {"eligible": eligible, "reason": "정식 반영·적용 확인; 명시적 정리 가능" if eligible else "미반영·미적용·보류 또는 검증 부족 자료를 보존합니다."}
+            results.append(record)
+        from goal_runtime import delivery_notes
+
+        for note in delivery_notes.versions(self.project):
+            if note["project"] != self.targets["project_id"]:
+                continue
+            record = delivery_notes.status_record(self, note)
+            record["cleanup"] = {"eligible": False, "reason": "리드 확정 노트의 버전과 근거를 보존합니다."}
+            if self.args.refresh and record["head_sha"]:
+                record["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
+                try:
+                    self.refresh_note_status(record, note)
+                    record.update(last_checked_at=record["last_attempt_at"], last_error=None)
+                except (self.api.WorkflowError, self.api.RESOLVER.ResolveError, OSError, ValueError, TypeError, KeyError) as error:
+                    record.update(last_error=str(error), review_status="unconfirmed")
             results.append(record)
         print(json.dumps({"schema_version": 1, "candidates": results}, ensure_ascii=False, indent=2))
 

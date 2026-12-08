@@ -4,7 +4,7 @@ import os
 from pathlib import PureWindowsPath
 from uuid import uuid4
 
-from .plan import GoalError, fields, integer, scope, text
+from .plan import DELIVERY_PLAN_HOSTS, GoalError, fields, integer, scope, text
 
 
 ASSIGNMENT = "task_id worker_id role scope base_sha prior_evidence completion".split()
@@ -189,6 +189,9 @@ def plan_block(state, task, current):
 def assign(state, op, req, project_attempts):
     require_lead(state, req)
     task = find(state["tasks"], "task_id", req["task_id"])
+    if state.get("delivery_worktree") and state.get("run_host") in DELIVERY_PLAN_HOSTS:
+        if req["role"] != task.get("role") or req["scope"] != task["scope"]:
+            raise GoalError("delivery_assignment_plan_mismatch")
     current = latest(state)
     old = current.get(req["task_id"], {})
     if req["expected_generation"] != old.get("generation", 0):
@@ -249,6 +252,8 @@ def mutate(state, op, req, project_attempts):
         attempt["report"] = {k: req[k] for k in ("outcome", "evidence_ref", "actor")}
         if attempt["status"] == "assigned":
             attempt.update(status=req["outcome"], ended_at=now())
+        if state.get("delivery_worktree"):
+            state.setdefault("status", "active")
         return {}
     common = {k: req[k] for k in ("actor", "attempt_id", "generation")}
     if op == "decision.request":

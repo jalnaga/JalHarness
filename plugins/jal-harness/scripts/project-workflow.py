@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -359,17 +360,33 @@ def registration_path(inProject, inCentral):
         raise WorkflowError("로컬 등록 상대 경로를 만들 수 없습니다. --central <원격-URL> 또는 --central <로컬-중앙> --central-remote <원격-URL>로 원격 연결하세요.") from error
 
 
+def discovery_module():
+    spec = importlib.util.spec_from_file_location("jal_discovery", PLUGIN_ROOT / "scripts/project_discovery.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def connection_command(inArgs):
     if inArgs.command == "init" and inArgs.knowledge_mode == "local":
         if inArgs.central or inArgs.central_remote:
             raise WorkflowError("local 모드와 중앙 연결 옵션을 함께 사용할 수 없습니다.")
         return init_project(inArgs, None)
     target = inArgs.target if inArgs.command == "init" else None
-    with central_location(inArgs.central, inArgs.central_remote, target, inArgs.command == "init") as connection:
+    with ExitStack() as stack:
+        if inArgs.apply:
+            # 같은 중앙의 등록부와 캐시 설치를 승인 해시 재계산 전에 직렬화한다.
+            location = (RESOLVER.remote_cache_path(inArgs.central) if is_remote_spec(inArgs.central)
+                        else infer_central(target, inArgs.central))
+            stack.enter_context(discovery_module().connection_lock(location))
+        connection = stack.enter_context(central_location(inArgs.central, inArgs.central_remote, target, inArgs.command == "init"))
         if inArgs.command == "init":
             init_project(inArgs, connection)
         else:
             link_project(inArgs, connection)
+        if inArgs.apply:
+            project = Path(target or inArgs.project).resolve()
+            discovery_module().remember(RESOLVER, connection, project, inArgs.note_policy)
 
 
 def push_notice(inCentral):
@@ -420,6 +437,7 @@ def init_project(inArgs, inConnection):
         "writes": {relative: hashlib.sha256(data).hexdigest() for relative, data in writes.items()},
         "connection": str(target / ".git/jal-harness-central") if inConnection else None,
     }
+    details["requested_note_policy"] = getattr(inArgs, "note_policy", None)
     plan = preview("init-project", details)
     if not require_apply(inArgs, plan):
         return
@@ -510,6 +528,7 @@ def link_project(inArgs, inConnection):
     }
     if not inArgs.apply:
         attributes_notice(project, attribute_rules, written)
+    details["requested_note_policy"] = getattr(inArgs, "note_policy", None)
     plan = preview("link-project", details)
     if not require_apply(inArgs, plan):
         return
@@ -642,6 +661,7 @@ def adopt_project(inArgs, inConnection):
     }
     if not inArgs.apply:
         attributes_notice(project, attribute_rules, written)
+    details["requested_note_policy"] = getattr(inArgs, "note_policy", None)
     plan = preview("adopt-project", details)
     if not require_apply(inArgs, plan):
         return
@@ -1157,8 +1177,9 @@ def parse_args():
     sub = parser.add_subparsers(dest="command", required=True)
     configure = sub.add_parser("configure", help="워커 모델 정책 설정과 위임")
     configure.add_argument("project", type=Path)
-    configure.add_argument("action", choices=("show", "set", "reset", "resolve", "wizard", "delegate", "knowledge"))
+    configure.add_argument("action", choices=("show", "set", "reset", "resolve", "wizard", "delegate", "knowledge", "archive"))
     configure.add_argument("knowledge_action", nargs="?", choices=("show", "set"))
+    configure.add_argument("--independent-sessions", choices=("always", "judgment_only", "never"))
     configure.add_argument("--mode", choices=("local", "central"))
     configure.add_argument("--central")
     configure.add_argument("--central-remote")
@@ -1180,6 +1201,13 @@ def parse_args():
     task_start.add_argument("--coordinator", required=True)
     task_start.add_argument("--scope", action="append", required=True)
     task_start.add_argument("--parent-task")
+    resource = sub.add_parser("task-resource", help="아카이빙 시 정리할 작업 보조 자원을 등록")
+    resource.add_argument("action", choices=("add",))
+    resource.add_argument("target")
+    resource.add_argument("--task", required=True)
+    resource.add_argument("--actor", required=True)
+    resource.add_argument("--path", required=True, type=Path)
+    resource.add_argument("--kind", choices=("junction", "dir"), required=True)
     task_release = sub.add_parser("task-release", help="해당 작업 소유권만 종료")
     task_release.add_argument("target")
     task_release.add_argument("--task", required=True)
@@ -1193,13 +1221,21 @@ def parse_args():
     assign.add_argument("--task", required=True)
     assign.add_argument("--actor", required=True)
     assign.add_argument("--worker", required=True)
-    assign.add_argument("--role", choices=(*roles, "implement"), required=True)
+    assignment = assign.add_mutually_exclusive_group(required=True)
+    assignment.add_argument("--role", choices=(*roles, "implement"))
+    assignment.add_argument("--roles", help="같은 세션에 배정할 역할 목록(쉼표 구분)")
     archive = sub.add_parser("archive", help="승인된 작업 검증·기본 통합·push·제출·정리")
     archive.add_argument("target")
     archive.add_argument("--actor", required=True)
-    archive.add_argument("--stage", choices=roles, required=True)
+    archive.add_argument("--stage", choices=(*roles, "all"), required=True)
     archive.add_argument("--task", required=True)
     archive.add_argument("--verify-command", required=True)
+    archive.add_argument("--uat", choices=("passed", "not-required"), help="코디네이터가 확인한 사용자 인수 상태")
+    archive.add_argument("--with-task", action="append", help="같이 병합·검증할 다른 제품 PR 작업 ID")
+    archive.add_argument("--reverify", action="store_true", help="동일 트리 검증도 다시 실행")
+    output = archive.add_mutually_exclusive_group()
+    output.add_argument("--summary", action="store_true")
+    output.add_argument("--plan-hash-only", action="store_true")
     archive.add_argument("--candidate", action="append", help="이번 작업의 후보 경로만 명시 선택(반복 가능)")
     archive.add_argument("--knowledge-decision", choices=("once", "persist", "defer"),
                          help="제품 게시 후 대기 중인 정확한 후보를 이번만 공유하거나 경로를 지속 승인하거나 보류")
@@ -1211,6 +1247,7 @@ def parse_args():
     batch.add_argument("--stage", required=True, choices=("integrate", "verify", "recover", "publish"))
     batch.add_argument("--actor", required=True)
     batch.add_argument("--verify-command", required=True)
+    batch.add_argument("--reverify", action="store_true", help="묶음 통합 HEAD의 검증을 다시 실행")
     batch.add_argument("--uat-evidence", type=Path)
     batch.add_argument("--verification-evidence", type=Path)
     batch.add_argument("--retain-resources", action="store_true")
@@ -1272,11 +1309,14 @@ def parse_args():
     resolve = sub.add_parser("resolve", help="프로젝트의 현재 지침 위치를 확인")
     resolve.add_argument("project")
     resolve.add_argument("--no-clone", action="store_true", help="원격 중앙 캐시가 없어도 clone하지 않음")
-    for command in (init, link, refresh, collect, policy, submit, migrate, source_migrate, index, checkout, sync, ownership, task_start, task_release, assign, archive, batch, cleanup):
+    for command in (init, link, refresh, collect, policy, submit, migrate, source_migrate, index, checkout, sync, ownership, task_start, resource, task_release, assign, archive, batch, cleanup):
         command.add_argument("--apply", action="store_true")
         command.add_argument("--expect-plan")
+    for command in (init, link):
+        command.add_argument("--note-policy", choices=("approved", "defer"))
+    discovery_module().arguments(sub)
     args = parser.parse_args()
-    if args.command == "configure" and args.action != "knowledge" and (args.knowledge_action or args.mode or args.central or args.central_remote or args.apply):
+    if args.command == "configure" and args.action not in ("knowledge", "archive") and (args.knowledge_action or args.mode or args.central or args.central_remote or args.apply):
         parser.error("지식 모드 옵션은 configure <project> knowledge에 지정하세요.")
     if hasattr(args, "apply") and args.apply != bool(args.expect_plan):
         parser.error("--apply와 --expect-plan을 함께 사용하세요.")
@@ -1286,7 +1326,23 @@ def parse_args():
 def main():
     args = parse_args()
     try:
+        if args.command in ("projects", "lead", "join", "project-register"):
+            return discovery_module().run(args, globals())
         if args.command == "configure":
+            if args.action == "archive":
+                from task_workflow import archive_policy
+                common = RESOLVER.git_common_dir(args.project)
+                mode = archive_policy(common)
+                if args.knowledge_action == "set" and args.independent_sessions:
+                    selected = {"independent_sessions": args.independent_sessions}
+                    plan = preview("archive-policy", {"project": str(common), "before": mode, "archive": selected})
+                    if require_apply(args, plan):
+                        atomic_write(common / "jal-harness-archive-policy.json", encoded(selected))
+                elif args.knowledge_action in (None, "show") and not args.independent_sessions:
+                    print(json.dumps({"archive": {"independent_sessions": mode}}))
+                else:
+                    raise WorkflowError("archive show 또는 archive set --independent-sessions를 지정하세요.")
+                return 0
             if args.action == "knowledge":
                 project, manifest = project_state(args.project)
                 if args.knowledge_action == "show":
@@ -1308,7 +1364,7 @@ def main():
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module.run(args, RESOLVER.git_common_dir(args.project))
-        if args.command in ("ownership-migrate", "task-start", "task-assign", "task-release", "task-status", "archive", "archive-batch", "knowledge-cleanup"):
+        if args.command in ("ownership-migrate", "task-start", "task-assign", "task-resource", "task-release", "task-status", "archive", "archive-batch", "knowledge-cleanup"):
             module_name = "central_cleanup" if args.command == "knowledge-cleanup" else "task_workflow"
             spec = importlib.util.spec_from_file_location("jal_harness_" + module_name, PLUGIN_ROOT / "scripts" / (module_name + ".py"))
             module = importlib.util.module_from_spec(spec)
@@ -1341,7 +1397,7 @@ def main():
         elif args.command == "resolve":
             print(json.dumps(RESOLVER.resolve(args.project, allow_clone=not args.no_clone), ensure_ascii=False, indent=2))
         return 0
-    except (WorkflowError, RESOLVER.ResolveError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except (WorkflowError, RESOLVER.ResolveError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"[ERROR] {error}", file=sys.stderr)
         return 1
 

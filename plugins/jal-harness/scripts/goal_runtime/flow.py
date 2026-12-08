@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import worker_config
 from . import changes, draft, host, store, workers, review_units, knowledge
-from .plan import GoalError, array, fields, integer, plan_graph, text
+from .plan import DELIVERY_PLAN_HOSTS, GoalError, array, fields, integer, plan_graph, text, validate_delivery_plan
 
 
 def choice(request, common, caps, complexity, task=None):
@@ -117,7 +117,10 @@ def prepare_units(checkout, path, state, current, planned, approvals):
         state.setdefault("review_units", {})[unit] = item
 
 
-def run(checkout, request, on_goal_created=None):
+def run(checkout, request, on_goal_created=None, *, delivery=None):
+    if "delivery" in request:
+        from .delivery import run as deliver
+        return deliver(checkout, request, on_goal_created)
     fields(request, ("goal_id", "request"), ("model", "effort", "draft_approvals"))
     approvals = request.get("draft_approvals", [])
     if not isinstance(approvals, list):
@@ -144,12 +147,13 @@ def run(checkout, request, on_goal_created=None):
             db.execute("INSERT OR REPLACE INTO run_draft_authority VALUES (?,?,?)",
                        (goal, json.dumps(original, sort_keys=True), json.dumps(approvals, sort_keys=True)))
     with host.attempt_lock(path, "run:" + goal, wait=True):
-        return drive(checkout, path, goal, request, on_goal_created)
+        return drive(checkout, path, goal, request, on_goal_created, delivery)
 
 
-def drive(checkout, path, goal, request, on_goal_created):
-    def command(op, key, actor="lead", **payload):
-        return store.execute(checkout, op, dict(goal_id=goal, actor=actor, operation_id=key, **payload))
+def drive(checkout, path, goal, request, on_goal_created, delivery=None):
+    lead = delivery["lead"] if delivery else "lead"
+    def command(op, key, actor=None, **payload):
+        return store.execute(checkout, op, dict(goal_id=goal, actor=actor or lead, operation_id=key, **payload))
 
     def snapshot():
         return store.execute(checkout, "goal.snapshot", dict(goal_id=goal))
@@ -159,7 +163,7 @@ def drive(checkout, path, goal, request, on_goal_created):
     original = {k: v for k, v in request.items() if k != "draft_approvals"}
     if exists:
         state = snapshot()
-        if state.get("run_request") != original:
+        if state.get("run_request") != original or bool(delivery) != bool(state.get("delivery_worktree")):
             raise GoalError("goal_request_conflict")
     git_common = store.common_directory(checkout)
     if not exists:
@@ -169,14 +173,17 @@ def drive(checkout, path, goal, request, on_goal_created):
         guidance = knowledge.goal_context(checkout, request["request"])
         with store.transaction(path, True) as db:
             guidance["observations"] = knowledge.project_observations(db)
-            store.mutate(db, "goal.open", dict(goal_id=goal, actor="lead", criteria=[],
+            store.mutate(db, "goal.open", dict(goal_id=goal, actor=lead, criteria=[],
                          operation_id="open", title=request["request"], scope=[], target_ref=ref))
             state = store.current_state(db, goal)
-            state.update(run_host=host.selected(), run_request=original, base_sha=base, planning_pending=True,
+            if delivery:
+                state["delivery_worktree"] = delivery["worktree"]
+                state["status"] = "active"
+            state.update(lead=lead, run_host=host.selected(), run_request=original, base_sha=base, planning_pending=True,
                          knowledge_context=guidance)
             if on_goal_created is None:
                 state["dashboard_open_pending"] = True
-            store.append_event(db, "goal.run_requested", dict(goal_id=goal, actor="lead", operation_id="request"),
+            store.append_event(db, "goal.run_requested", dict(goal_id=goal, actor=lead, operation_id="request"),
                                state, {})
         if on_goal_created is not None:
             on_goal_created()
@@ -185,7 +192,7 @@ def drive(checkout, path, goal, request, on_goal_created):
         with store.transaction(path, True) as db:
             state = store.current_state(db, goal)
             del state["dashboard_open_pending"]
-            store.append_event(db, "goal.dashboard_claimed", dict(goal_id=goal, actor="lead",
+            store.append_event(db, "goal.dashboard_claimed", dict(goal_id=goal, actor=lead,
                                operation_id=str(uuid4())), state, {})
         on_goal_created()
     if "run_result" in state and not request.get("draft_approvals"):
@@ -193,6 +200,47 @@ def drive(checkout, path, goal, request, on_goal_created):
             review_units.check_refs(checkout, state, item)
         return state["run_result"]
     family = state.get("run_host") or ("external" if "JAL_GOAL_HOST_ARGV" in os.environ else "orca")
+    resumable = set()
+    if delivery and family in ("claude", "codex"):
+        from . import native_host
+        from .delivery import ensure_work, git, run_cli
+
+        for attempt in workers.latest(state).values():
+            report = attempt.get("host_receipt", {})
+            if (attempt["status"] not in ("assigned", "blocked") or attempt["launch_status"] != "completed"
+                    or not (report.get("outcome") == "blocked" or
+                            (attempt["status"] == "blocked" and report.get("conflicts")))):
+                continue
+            work = ensure_work(delivery)
+            registrations = json.loads(run_cli(delivery["checkout"], "task-status", delivery["checkout"], "--json"))["tasks"]
+            registered = next((task for task in registrations if task["task_id"] == goal), {})
+            task = next((item for item in state["tasks"] if item["task_id"] == attempt["task_id"]), {})
+            if (registered.get("coordinator") != lead or registered.get("branch") != delivery["feature_branch"]
+                    or registered.get("worktree") != str(work) or sorted(registered.get("scopes", [])) != sorted(delivery["scope"])
+                    or registered.get("archive") or task.get("role") != attempt["role"] or task.get("scope") != attempt["scope"]
+                    or task.get("status") != "planned" or git(work, "rev-parse", "HEAD") != attempt["base_sha"]
+                    or (git(work, "status", "--porcelain") and not (family == "codex" and native_host.preserved_checkout(
+                        work, attempt["base_sha"], attempt["scope"], report)))):
+                raise GoalError("blocked_delivery_assignment_changed")
+            if not native_host.completed_blocker(checkout, family, delivery, attempt):
+                raise GoalError("blocked_delivery_worker_unconfirmed")
+            aid = attempt["attempt_id"]
+            if attempt["status"] == "assigned":
+                command("decision.request", aid + ":blocker", attempt["worker_id"], attempt_id=aid,
+                        generation=attempt["generation"], task_id=attempt["task_id"],
+                        body=json.dumps(report.get("conflicts") or report.get("output"), ensure_ascii=False),
+                        evidence_ref=report["evidence_ref"])
+                command("worker.report", "report:blocked:" + aid, attempt["worker_id"], attempt_id=aid,
+                        generation=attempt["generation"], task_id=attempt["task_id"], outcome="blocked",
+                        evidence_ref=report["evidence_ref"])
+            resumable.add(aid)
+        state = snapshot()
+    for attempt in workers.latest(state).values():
+        decisions = [d for d in state["decisions"] if d["attempt_id"] == attempt["attempt_id"]]
+        if attempt["status"] == "blocked" and decisions:
+            if decisions[-1]["status"] == "pending":
+                raise GoalError("worker_blocked:" + attempt["task_id"] + ":" + decisions[-1]["decision_id"])
+            resumable.add(attempt["attempt_id"])
     caps = host.call(checkout, {"action": "capabilities"}, family=family)
     if caps.get("status") in ("unknown", "failed"):
         failure = "host_capabilities_unavailable:" + str(caps.get("reason"))
@@ -200,17 +248,42 @@ def drive(checkout, path, goal, request, on_goal_created):
             with store.transaction(path, True) as db:
                 pending = store.current_state(db, goal)
                 pending["planning_error"] = failure
-                store.append_event(db, "goal.planning_blocked", dict(goal_id=goal, actor="lead",
+                store.append_event(db, "goal.planning_blocked", dict(goal_id=goal, actor=lead,
                                    operation_id=str(uuid4()), reason=failure), pending, {})
         raise GoalError(failure)
     if state.get("planning_pending"):
+        from .ownership import advise_migration
+        advise_migration(git_common)
         selected, reason = choice(request, git_common, caps, "high")
-        plan = host.call(checkout, dict(action="plan", request=request["request"], goal_id=goal,
-                                       requested=selected, model_reason=reason, knowledge=state.get("knowledge_context", {})), family=family)
-        if plan.get("status") in ("unknown", "failed"):
-            raise GoalError("host_plan_unavailable:" + str(plan.get("reason")))
-        tasks, edges = plan.get("tasks"), plan.get("dependencies")
-        plan_graph(tasks, edges)
+        planning_request = request["request"]
+        if delivery:
+            planning_request += ("\n허용 편집 범위 " + json.dumps(delivery["scope"], ensure_ascii=False)
+                                 + "\n제품 구현과 기능 검증은 한 implement 작업에 배정할 수 있습니다. 독립 판단이 필요한 작업만 추가하세요. "
+                                 "테스터의 보호 테스트는 구현자 범위에서 제외하고 편집 작업 간 선행 관계를 지정하세요.")
+        packet = dict(action="plan", request=planning_request, goal_id=goal, requested=selected,
+                      model_reason=reason, knowledge=state.get("knowledge_context", {}))
+        product_plan = delivery and family in DELIVERY_PLAN_HOSTS
+        if product_plan:
+            packet.update(delivery_plan=True, plan_attempt=1)
+        for attempt in (1, 2):
+            plan = host.call(checkout, packet, family=family)
+            if plan.get("status") in ("unknown", "failed"):
+                raise GoalError("host_plan_unavailable:" + str(plan.get("reason")))
+            tasks, edges = plan.get("tasks"), plan.get("dependencies")
+            plan_graph(tasks, edges)
+            for task in tasks:
+                if not task["scope"]:
+                    task.setdefault("pr_unit", None)
+            try:
+                if product_plan:
+                    validate_delivery_plan(tasks, edges)
+            except GoalError as exc:
+                if attempt == 2:
+                    raise
+                packet = dict(packet, plan_attempt=2, request=planning_request +
+                              "\n앞선 계획의 역할 검증 실패(" + str(exc) + "). 보호 기준 작업의 role은 tester로 지정하세요.")
+            else:
+                break
         routes = array(plan.get("finding_routes", []))
         ids = {t["task_id"] for t in tasks}
         for route in routes:
@@ -220,7 +293,7 @@ def drive(checkout, path, goal, request, on_goal_created):
             if route["sender"] == route["recipient"] or not set(route.values()) <= ids:
                 raise GoalError("invalid_finding_route")
         for index, task in enumerate(tasks):
-            if task.get("pr_unit") and any(other["pr_unit"] == task["pr_unit"] and
+            if task.get("pr_unit") and any(other.get("pr_unit") == task["pr_unit"] and
                     workers.overlaps(other["scope"], task["scope"]) for other in tasks[:index]):
                 raise GoalError("overlapping_review_scope")
         if not tasks:
@@ -234,11 +307,13 @@ def drive(checkout, path, goal, request, on_goal_created):
                 choice(request, git_common, caps, task["complexity"], task)
             if bool(task["scope"]) != bool(task["pr_unit"]):
                 raise GoalError("invalid_review_scope")
+            if delivery and not workers.within(task["scope"], delivery["scope"]):
+                raise GoalError("outside_delivery_scope")
             for root in task["scope"]:
                 workers.path_parts(root)
         initial = source_state(checkout, pinned_knowledge=True)
         with store.transaction(path, True) as db:
-            common = dict(goal_id=goal, actor="lead", criteria=[])
+            common = dict(goal_id=goal, actor=lead, criteria=[])
             roots = sorted({root for task in tasks for root in task["scope"]})
             store.mutate(db, "plan.revise", dict(common, operation_id="plan", expected_revision=1,
                                                  tasks=tasks, dependencies=edges, reason="요청에 대한 실행 계획"))
@@ -248,18 +323,16 @@ def drive(checkout, path, goal, request, on_goal_created):
                 state["planner_session_id"] = plan.get("session_id")
             state.update(scope=roots, planning_pending=False, initial_source=initial, capabilities=caps,
                          finding_routes=routes)
-            store.append_event(db, "goal.run_started", dict(goal_id=goal, actor="lead", operation_id="run"),
+            store.append_event(db, "goal.run_started", dict(goal_id=goal, actor=lead, operation_id="run"),
                                state, {})
     checked_at = time.monotonic()
     while True:
         state = snapshot()
         current = workers.latest(state)
-        for a in current.values():
-            if "message_error" in a:
-                raise GoalError("worker_message_conflict:" + a["task_id"])
         planned = [t for t in state["tasks"] if t["status"] != "cancelled"]
         rechecks = {k for k, a in current.items() if workers.needs_recheck(state, a, current)}
-        prepare_units(checkout, path, state, current, planned, request.get("draft_approvals", []))
+        if not delivery:
+            prepare_units(checkout, path, state, current, planned, request.get("draft_approvals", []))
         if not rechecks and all(current.get(t["task_id"], {}).get("status") == "completed" for t in planned):
             break
         with store.transaction(path, False) as db:
@@ -274,7 +347,7 @@ def drive(checkout, path, goal, request, on_goal_created):
                 with store.transaction(path, True) as db:
                     updated = store.current_state(db, goal)
                     updated["capabilities"] = fresh
-                    store.append_event(db, "host.capabilities", dict(goal_id=goal, actor="lead",
+                    store.append_event(db, "host.capabilities", dict(goal_id=goal, actor=lead,
                                        operation_id=str(uuid4())), updated, {})
             caps = fresh
             checked_at = time.monotonic()
@@ -290,7 +363,10 @@ def drive(checkout, path, goal, request, on_goal_created):
         for task in sorted(planned, key=lambda t: (t["task_id"] not in recipients, -t["priority"])):
             key = task["task_id"]
             attempt = current.get(key)
-            if not attempt or key in rechecks:
+            retry_blocker = attempt and attempt["attempt_id"] in resumable
+            if not attempt or key in rechecks or retry_blocker:
+                if delivery and any(a["status"] == "assigned" for a in workers.latest(snapshot()).values()):
+                    continue
                 if not free or workers.plan_block(state, task, current):
                     continue
                 tier = "high" if task["role"] == "accept" else task["complexity"]
@@ -301,8 +377,16 @@ def drive(checkout, path, goal, request, on_goal_created):
                 generation = 0
                 if attempt:
                     generation = attempt["generation"]
-                    inputs["previous_result"] = attempt["host_receipt"]["output"]
+                    inputs["previous_blocker" if retry_blocker else "previous_result"] = attempt["host_receipt"]["output"]
                     inputs["previous_evidence"] = attempt["host_receipt"]["evidence_ref"]
+                    if retry_blocker:
+                        inputs["lead_decisions"] = [d["response"] for d in state["decisions"]
+                                                     if d["attempt_id"] == attempt["attempt_id"] and d["status"] == "resolved"]
+                        if "proposal_ref" in attempt["host_receipt"]:
+                            inputs["proposal_ref"] = attempt["host_receipt"]["proposal_ref"]
+                            inputs["proposal_sha256"] = attempt["host_receipt"].get("proposal_sha256")
+                            inputs["proposal_attempt"] = attempt["attempt_id"]
+                            inputs["proposal_index"] = attempt["host_receipt"].get("proposal_index")
                 disputes = [d for d in state["decisions"] if key == "review-" + d.get("attempt_id", "")]
                 if disputes:
                     inputs["disputes"] = [{k: d[k] for k in ("decision_id", "body", "evidence_ref")}
@@ -315,7 +399,8 @@ def drive(checkout, path, goal, request, on_goal_created):
                                sharing_rule="수신자의 판정에 영향을 주는 발견만 파일·행 근거와 공유하세요.")
                 try:
                     command("task.claim", f"claim:{key}:{generation}", task_id=key, role=task["role"],
-                            scope=task["scope"], worker_id=goal + "/" + key, base_sha=state["base_sha"],
+                            scope=task["scope"], worker_id=goal + "/" + key,
+                            base_sha=(changes.git(checkout, "rev-parse", "HEAD").decode().strip() if delivery else state["base_sha"]),
                             expected_generation=generation, lead_generation=1, completion=task["verification"],
                             prior_evidence=predecessors, context=context)
                 except GoalError as exc:
@@ -340,13 +425,22 @@ def drive(checkout, path, goal, request, on_goal_created):
             if observed["launch_status"] != "completed":
                 continue
             report = observed["host_receipt"]
-            if "message_error" in workers.latest(snapshot())[attempt["task_id"]]:
-                raise GoalError("worker_message_conflict:" + attempt["task_id"])
+            observed_attempt = workers.latest(snapshot())[attempt["task_id"]]
+            if observed_attempt.get("message_warning") or observed_attempt.get("message_error"):
+                # 손상된 메시지는 원본 영수증에 남기고 작업 산출물을 계속 판정한다.
+                report = dict(report, applied_notes=[], ignored_notes=[], findings=[])
+            needs_decision = report.get("conflicts") and (attempt["scope"] or any(
+                attempt["task_id"] == "review-" + d["attempt_id"] for d in state["decisions"]))
+            if report.get("outcome") == "blocked" or needs_decision:
+                decision = command("decision.request", aid + ":blocker", attempt["worker_id"], **token,
+                                   task_id=attempt["task_id"], body=json.dumps(report.get("conflicts") or report.get("output"), ensure_ascii=False),
+                                   evidence_ref=report["evidence_ref"])
+                command("worker.report", "report:blocked:" + aid, attempt["worker_id"], **token,
+                        task_id=attempt["task_id"], outcome="blocked", evidence_ref=report["evidence_ref"])
+                reason = "worker_decision_required:" if needs_decision else "worker_blocked:"
+                raise GoalError(reason + attempt["task_id"] + ":" + decision["decision_id"])
             if report.get("conflicts"):
                 disputed = attempt["task_id"]
-                if attempt["scope"] or any(
-                        disputed == "review-" + d["attempt_id"] for d in state["decisions"]):
-                    raise GoalError("worker_decision_required:" + disputed)
                 command("decision.request", aid + ":conflict", attempt["worker_id"], **token,
                         task_id=disputed, body=json.dumps(report["conflicts"], ensure_ascii=False),
                         evidence_ref=report["evidence_ref"])
@@ -379,6 +473,29 @@ def drive(checkout, path, goal, request, on_goal_created):
                 affected = {k for note in report.get("applied_notes", []) for k in array(note.get("affected_keys", []))}
                 if not changed <= affected:
                     raise GoalError("unscoped_recheck")
+            if delivery and (report.get("session_id") == delivery["lead"] or any(
+                    a.get("session_id") == report.get("session_id") for a in current.values()
+                    if a["task_id"] != attempt["task_id"])):
+                raise GoalError("independent_delivery_roles_required")
+            if delivery and family in DELIVERY_PLAN_HOSTS and not attempt["scope"]:
+                from .delivery import ensure_work, git
+                work = ensure_work(delivery)
+                if git(work, "rev-parse", "HEAD") != attempt["base_sha"] or git(work, "status", "--porcelain"):
+                    raise GoalError("read_only_delivery_changed")
+            if delivery and attempt["scope"]:
+                from .delivery import commit, ensure_work, git
+                work = ensure_work(delivery)
+                sha = report.get("result_sha")
+                location = report if report.get("worktree") else report.get("output")
+                if (not isinstance(location, dict) or Path(location.get("worktree", "")).resolve() != work
+                        or location.get("branch") != delivery["feature_branch"] or not sha
+                        or report.get("verification", {}).get("exit_code") != 0):
+                    raise GoalError("worker_delivery_unverified")
+                changes.scope_check(work, attempt["base_sha"], sha, attempt["scope"])
+                if git(work, "rev-parse", "HEAD") != sha:
+                    raise GoalError("worker_head_changed")
+                if attempt["role"] == "implement" or delivery.get("number"):
+                    commit(delivery)
             actor = attempt["worker_id"]
             target = dict(task_id=attempt["task_id"], **token)
             for decision in state["decisions"]:
@@ -401,6 +518,12 @@ def drive(checkout, path, goal, request, on_goal_created):
             # 모드 전환으로 설치한 지침 사본과 연결 설정 이외의 변경은 여전히 거부한다.
             initial = {k: v for k, v in initial.items() if k not in ("knowledge_mode", "full_status")}
             current_source = {k: v for k, v in current_source.items() if k not in ("knowledge_mode", "full_status")}
+        if delivery:
+            from .delivery import ensure_work, git
+            if git(ensure_work(delivery), "rev-parse", "HEAD") != state["base_sha"]:
+                raise GoalError("source_state_changed")
+            initial = {k: v for k, v in initial.items() if k != "refs_digest"}
+            current_source.pop("refs_digest", None)
         if current_source != initial:
             raise GoalError("source_state_changed")
     if any(d["status"] == "pending" for d in state["decisions"]):
@@ -416,9 +539,14 @@ def drive(checkout, path, goal, request, on_goal_created):
     result = dict(goal_id=goal, output=next(iter(outputs.values())) if len(outputs) == 1 else outputs,
                   evidence={k: a["host_receipt"]["evidence_ref"] for k, a in current.items()},
                   pr_materials=materials)
+    warnings = [{"task_id": a["task_id"], "reason": a.get("message_warning") or a.get("message_error"),
+                 "evidence_ref": a["host_receipt"].get("evidence_ref")}
+                for a in state["attempts"] if a.get("message_warning") or a.get("message_error")]
+    if warnings:
+        result["message_warnings"] = warnings
     with (changes.pin_refs(checkout, pins) if pins else nullcontext()), store.transaction(path, True) as db:
         latest = store.current_state(db, goal)
-        workers.require_lead(latest, dict(actor="lead", lead_generation=1))
+        workers.require_lead(latest, dict(actor=lead, lead_generation=1))
         if any(latest.get(k) != state.get(k) for k in ("revision", "notes", "attempts", "decisions", "review_units")):
             raise GoalError("run_state_changed")
         detail = state.get("knowledge_context", {}).get("refresh_detail")
@@ -426,6 +554,6 @@ def drive(checkout, path, goal, request, on_goal_created):
             result["knowledge_refresh_detail"] = detail
         if latest.get("run_result") != result:
             latest.update(run_result=result, status="closed")
-            store.append_event(db, "goal.run_completed", dict(goal_id=goal, actor="lead",
+            store.append_event(db, "goal.run_completed", dict(goal_id=goal, actor=lead,
                                operation_id=str(uuid4())), latest, {"status": "closed"})
     return result

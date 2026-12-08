@@ -29,3 +29,5 @@ description: Configure, inspect or reset JalHarness project settings for knowled
 * CLI 생성기는 성공 시 JSON 영수증을, 실패 시 비정상 종료 코드를 반환해야 한다. 실제 모델·effort가 관측되면 어댑터는 영수증의 actual 객체로 반환할 수 있다. 실행 ID만 받은 경우 confirmed는 null이다. 네이티브 경로도 같은 원칙으로 요청값과 관측값을 보고한다. 거부·실패 또는 생성 여부 불명 시 원본 영수증을 보존하고 자동으로 다른 생성기를 호출하지 않는다.
 
 CLI 영수증에는 생성 성공을 뜻하는 ok 또는 success의 true, 비어 있지 않은 문자열 실행 식별자(id, agent_id, dispatchId), 또는 생성 상태(created, started, running, succeeded, success) 중 하나가 필요하다. error 또는 상충하는 실패 표시가 있거나 응답을 해석할 수 없으면 출력 원문과 함께 중단한다. 재호출하기 전에 호스트에서 첫 요청의 생성 여부를 확인한다.
+
+프로젝트 아카이빙에서 별도 세션을 요구할 단계는 `configure <project> archive show`로 확인한다. 변경할 때는 `configure <project> archive set --independent-sessions judgment_only`를 미리보기한 뒤 승인한 계획 해시로 적용한다. 선택지는 always, judgment_only, never다. 이 설정은 워커 배정에만 적용한다. 작업 코디네이터와 제품 리드의 소유권은 최초 배정을 따른다.

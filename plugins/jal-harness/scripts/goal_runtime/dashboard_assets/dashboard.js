@@ -349,16 +349,37 @@ function switchProject(goal){
   switchGoal();
   if (!p?.goals.length) status(p?.error ? errMsg(p.error,0) : "등록된 목표 없음");
 }
+let catalogBusy=false;
 async function loadCatalog(){
+  if (catalogBusy) return;
+  catalogBusy=true;
+  const selection=epoch;
   try {
-    const response=await fetch("/api/projects");
+    const response=await fetch("/api/projects",{signal:AbortSignal.timeout(30000)});
     if (!response.ok) throw new Error();
-    catalog=await response.json();
+    const rows=await response.json();
+    if (selection!==epoch) return;
+    const previous=el("project").value, goal=el("goal").value;
+    catalog=rows;
+    portfolioViews(rows);
+    el("sources").hidden=!rows.some(p=>"team_registered" in p || p.error==="registry_unavailable");
+    el("sourceRows").replaceChildren(...rows.map(p=>{
+      const origin=p.project==="demo" && !p.local_path ? "예시" :
+        p.team_registered===true ? "중앙 등록" : p.team_registered===false ? "로컬 등록" : "직접 지정";
+      const checked=p.last_checked_at ? " · 마지막 확인 "+when(p.last_checked_at) : "";
+      const lookup=p.error ? p.error+" · 연결 복구 후 자동 재조회" : "목표 "+p.goals.length+"개";
+      return node("p",p.project+" · "+origin+" · "+lookup+checked+(p.stale ? " · 캐시" : ""));
+    }));
+    if (previous && goal && rows.some(p=>p.project===previous && p.goals.includes(goal))){
+      options(el("project"),rows.map(p=>p.project),rows.map(p=>p.name || p.project));
+      options(el("goal"),rows.find(p=>p.project===previous).goals);
+      return;
+    }
     options(el("project"),catalog.map(p=>p.project),catalog.map(p=>p.name || p.project));
     const params=new URLSearchParams(location.search);
-    const project=params.get("project");
+    const project=previous || params.get("project");
     if (catalog.some(p=>p.project===project)) el("project").value=project;
-    const target=params.get("goal");
+    const target=project===params.get("project") ? params.get("goal") : null;
     const entry=catalog.find(p=>p.project===project);
     if (target && entry && !entry.goals.includes(target)){
       el("goal").replaceChildren();
@@ -366,7 +387,7 @@ async function loadCatalog(){
       return;
     }
     switchProject(target);
-  } catch {status(errMsg("",0))}
+  } catch {status(errMsg("",0))} finally {catalogBusy=false}
 }
 el("project").onchange=()=>switchProject(); el("goal").onchange=switchGoal;
 el("picker").onchange=e=>choose(e.target.value);
@@ -434,5 +455,119 @@ el("play").onclick=async ()=>{
 setInterval(showElapsed,1000);
 window.addEventListener("offline",()=>status("오프라인 · 연결 대기"));
 window.addEventListener("online",()=>{status("재연결 중");poll()});
-setInterval(()=>el("goal").value ? poll() : loadCatalog(),1500);
+setInterval(poll,1500);
+setInterval(loadCatalog,3000);
 loadCatalog();
+function portfolioViews(rows){
+  const features=rows.flatMap(p=>p.portfolios || []);
+  const visible=features.length || rows.some(p=>p.team_registered!==undefined || p.work?.length);
+  el("portfolioViews").hidden=!visible;
+  if (!visible) return;
+  const byId=new Map(rows.map(p=>[p.registry_id || p.project,p]));
+  const rowsNode=el("portfolioRows");
+  const expanded=new Set([...rowsNode.querySelectorAll("details[open][data-note]")].map(d=>d.dataset.note));
+  function noteRow(title,n,key){
+    const panel=node("details",undefined,"portfolio-note");
+    panel.dataset.note=key;
+    panel.open=expanded.has(key);
+    const source=[n.note_id,"v"+(n.version ?? "미확인"),n.actor || n.lead].filter(Boolean).join(" · ");
+    const status=n.review_status || n.submission_status || n.status || "미확인";
+    panel.append(node("summary",title+" · "+source+" · "+status));
+    panel.append(node("p",n.observation || "본문 미확인"));
+    const values=node("dl");
+    const validation={fact:"검증 사실",hypothesis:"가설"}[n.validation];
+    const fields=[["조건",n.conditions],["한계",n.limitations],["검증 구분",validation],
+      [n.confirmed_at ? "확정 시각" : "작성 시각",n.confirmed_at || n.created_at],
+      ["제출 시각",n.submitted_at],["중앙 후보 PR",n.url],["제출 커밋",n.submission_commit],
+      ["연결 노트",n.delivery_note_id && (n.delivery_note_id+" · v"+(n.delivery_version ?? "미확인"))]];
+    if (n.source_commit) fields.push(["원본 커밋",n.source_commit]);
+    for (const [label,value] of fields){
+      const datum=node("dd",value || "미확인");
+      if (label==="중앙 후보 PR" && value){
+        const link=node("a",value);
+        link.href=value;
+        datum.replaceChildren(link);
+      }
+      values.append(node("dt",label),datum);
+    }
+    panel.append(values);
+    return panel;
+  }
+  function memberRow(f,m){
+    const p=byId.get(m.project_id), work=p?.work?.find(w=>w.goal_id===m.goal_id);
+    const delivered=work?.delivery, merge=f.merges[m.project_id] || {}, change=m.change;
+    const archiveReason={codex_archive_permission_denied:"Codex 역할 세션에서 명령 실행 권한 거부",
+      claude_archive_permission_denied:"Claude 역할 세션에서 명령 실행 권한 거부",
+      native_archive_tool_result_unconfirmed:"배정 세션의 명령 실행 결과 미확인",
+      native_archive_action_receipt_missing:"프로젝트 상태 변경 후 배정 세션의 실행 기록 미확인"};
+    const stage=archiveReason[merge.reason] || merge.reason || (f.verification.status==="passed" ? "병합 대기" : "조합 검증");
+    const box=node("section",undefined,"card");
+    const a=m.authority;
+    const authority={confirmed:"제품 PR 아카이빙 승인 확인",mismatch:"제품 PR 승인 또는 배정 불일치",unconfirmed:"제품 PR 승인 미확인"};
+    box.append(node("h3",(work?.title || m.goal_id)+" · "+m.task_id),
+      node("p",m.project_id+" · "+m.head_ref+" → "+change.target_ref+" · 리드 "+m.lead),
+      node("p","제품 PR "+change.repository+" #"+change.pr_id+" · "+(merge.merge_sha || "병합 SHA 대기")),
+      node("p",authority[a.approval]+" · 현재 상태 "+(a.status || "미확인")),
+      node("p","조합 검증 "+f.verification.status+" · "+m.head_sha+" · "+(m.version || "")),
+      node("p",merge.status==="merged" ? "병합 완료" : stage+(merge.session ? " · "+merge.session : "")));
+    box.append(details("승인과 실행 근거",[
+      "대상 기준 SHA "+(change.base_sha || "미확인"),
+      "인수 SHA "+(a.accepted_sha || "미확인"),"독립 검증 SHA "+(a.verified_sha || "미확인"),
+      "정리 "+(a.cleanup || merge.archive_status || "미확인"),a.pr_url].filter(Boolean).join(" · ")));
+    const release=f.releases[m.project_id];
+    box.append(node("p","패키지 "+release.status+" "+(release.version || "")+" "+(release.evidence_ref || "")));
+    if (p?.error) box.append(node("p","조회 실패 · "+p.error+" · 연결 복구 후 재조회"));
+    if (delivered?.completion_note?.note_id) box.append(noteRow("리드 완료 노트",delivered.completion_note,
+      f.feature_id+"/"+m.project_id+"/"+delivered.completion_note.note_id));
+    return box;
+  }
+  const grouping=el("groupBy").value;
+  const items=[];
+  if (grouping==="feature") {
+    for (const f of features){
+      items.push(node("h2",f.feature_id),node("p",f.contract+" · "+f.criteria.join(" / ")),
+        node("p","의존 순서 "+f.members.map(m=>m.project_id).join(" → ")));
+      f.members.forEach(m=>items.push(memberRow(f,m)));
+      (f.combination_notes || []).forEach(n=>items.push(noteRow("조합 노트",n,f.feature_id+"/"+n.note_id)));
+    }
+    if (!features.length) items.push(node("p","등록된 상위 기능 없음"));
+  } else {
+    for (const p of rows){
+      items.push(node("h2",p.name || p.project));
+      for (const w of p.work || []){
+        items.push(node("p",w.title+" · "+w.goal_id+" · "+(w.delivery?.feature_branch || w.branch || "브랜치 미기록")+
+          " → "+(w.delivery?.target_branch || w.base)+" · 리드 "+(w.lead || "미기록")+" · "+(w.status || "진행 중")));
+        const product=w.delivery?.product_pr;
+        if (product) items.push(node("p","제품 PR #"+product.number+" · "+product.status+
+          " · "+(product.merge_sha || "병합 대기")+" "+(product.url || "")));
+        if (!product && !w.changes.length) items.push(node("p","제품 PR 기록 없음"));
+        const receipt=w.delivery?.verification_evidence;
+        const verified=(receipt?.sha && receipt.exit_code===0 && receipt.sha===w.delivery?.verified_sha &&
+          receipt.sha===product?.merge_sha && w.delivery?.verified_by) ||
+          (w.archive?.verified_head && w.archive.verified_head===w.archive.integrated);
+        const verification=verified ? "검증 통과 · "+(receipt?.sha || w.archive.verified_head) : w.delivery ? "미검증" : "검증 기록 없음";
+        const next=w.archive?.last_error || w.delivery?.retry_stage || (verified ? (w.delivery?.status==="archived" ? "완료" : "게시·정리")
+          : product?.merge_sha ? "병합 SHA 검증" : product ? "제품 PR 인수·병합" : "다음 단계 미기록");
+        items.push(node("p",verification+" · 다음 단계 "+next));
+        const completion=w.delivery?.completion_note;
+        if (completion?.note_id){
+          items.push(noteRow("리드 완료 노트",{lead:w.lead,...completion},p.project+"/"+completion.note_id));
+        }
+        for (const c of w.changes) items.push(node("p","제품 PR "+c.repository+" #"+c.pr_id+" · "+c.status+" "+(c.merge_sha || "")));
+        for (const n of w.worker_notes) items.push(details("워커 협업 노트 "+n.note_id,
+          [n.actor,n.time,n.body].filter(Boolean).join(" · ")));
+      }
+      for (const a of p.archives || []){
+        const w=p.work?.find(w=>w.goal_id===a.task_id);
+        const direct=a.archive.integrated && !w?.delivery && !w?.changes?.length;
+        items.push(node("p",[a.task_id,a.archive.state,a.archive.last_error,
+          direct ? "직접 통합 · 제품 PR 없음" : "",a.archive.integrated].filter(Boolean).join(" · ")));
+      }
+      for (const f of features) for (const m of f.members) if (m.project_id===(p.registry_id || p.project)){
+        items.push(node("h3","상위 기능 "+f.feature_id),memberRow(f,m));
+      }
+    }
+  }
+  rowsNode.replaceChildren(...items);
+}
+el("groupBy").onchange=()=>portfolioViews(catalog);

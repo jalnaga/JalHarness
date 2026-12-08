@@ -5,6 +5,8 @@
 <script defer src="/dashboard.js"></script></head>
 <body><header><div><strong><b>⌁</b> JalHarness</strong><div class="buttons"><label>프로젝트 <select id="project"></select></label><label>목표 <select id="goal"></select></label></div></div></header>
 <main><p id="connection" role="status">프로젝트 조회 중</p>
+<details id="sources" hidden><summary>중앙 프로젝트와 실행 DB</summary><div id="sourceRows"></div></details>
+<details id="portfolioViews" open hidden><summary>프로젝트와 상위 기능</summary><label>목록 기준 <select id="groupBy"><option value="project">프로젝트</option><option value="feature">상위 기능</option></select></label><div id="portfolioRows"></div></details>
 <div id="workspace" hidden>
 <section class="hero"><div><span class="tag" id="goalTag"></span><h1 id="title"></h1><details id="request"><summary>요청 원문</summary><p id="original"></p></details><p id="elapsed"></p><p id="target"></p></div>
 <svg viewBox="0 0 330 105" aria-hidden="true"><g fill="none" stroke-width="3"><path stroke="#a2c4aa" d="M14 23H314"/><path stroke="#adf584" d="M48 23Q60 23 70 44T90 65H237Q251 65 264 44T282 23"/><path stroke="#81c6b1" d="M104 65Q116 65 127 80T148 95H180Q192 95 201 80T220 65"/></g><g fill="#c4fa9a"><circle cx="48" cy="23" r="5"/><circle cx="104" cy="65" r="5"/><circle cx="180" cy="95" r="5"/><circle cx="220" cy="65" r="5"/><circle cx="282" cy="23" r="5"/></g></svg></section>
