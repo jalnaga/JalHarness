@@ -25,9 +25,11 @@ GIT_SQ = r"'[^']*'(?:\\['!]'[^']*')*"
 GIT_PARAMETER = re.compile(rf"({GIT_SQ})(?:(=)({GIT_SQ})?)?(?=[ \t\r\n\v\f]|$)")
 
 
-def validate(op, req):
+def validate(op, req, *, local_product=False):
     fields(req, ("goal_id", "actor", "lead_generation", "operation_id", *OPERATIONS[op]))
     for key, value in req.items():
+        if local_product and key == 'pr_id' and value is None:
+            continue
         if key in ("lead_generation", "pr_id"):
             integer(value, 1)
         elif key == "required_checks":

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from . import store, workers, knowledge_review
+from . import changes, store, workers, knowledge_review
 from .knowledge import strings
 from .plan import GoalError
 
@@ -219,7 +219,8 @@ def sql_view(db, goal, cursor, after=0, anchor=None):
                              last_checked_at=a.get("last_checked_at"),
                              history=[h for h in history[wid]["history"] if h["cursor"] <= end])
     prepared = state.get("review_units", {}).values() or state.get("run_result", {}).get("pr_materials", [])
-    reviews = [{k: m[k] for k in ("pr_unit", "base_sha", "head_sha", "url", "publication_approval_required")
+    reviews = [{k: m[k] for k in ("pr_unit", "base_sha", "head_sha", "url", "publication_approval_required",
+                                 "review_id", "task_id", "status", "target_ref", "candidate_sha")
                 if k in m} for m in prepared]
     planned = {t["task_id"]: t for t in state.get("tasks", [])}
     current = {a["task_id"]: a for a in state.get("attempts", [])}
@@ -308,13 +309,121 @@ def public_note(note, restricted=()):
     return result
 
 
-def catalog(db, central=None):
-    from .portfolio import records
+def goal_progress(db, state, attempts_in_project):
+    resumed = workers.resume(state, {}, attempts_in_project, [])
+    attempts = [{k: a.get(k) for k in ("attempt_id", "task_id", "worker_id", "generation",
+                "launch_key", "session_id", "launch_status", "last_checked_at")}
+                for a in workers.latest(state).values()]
+    owner = state["lead"]
+    actions = [dict(reason=w["reason"], action=w.get("next_action", "goal.resume"),
+                    task_id=w["task_id"], owner=owner) for w in resumed["waiting_tasks"]]
+    actions.extend(dict(reason=c["status"], action=c["next_action"], run_id=c["run_id"],
+                        owner=c.get("reviewer") or owner) for c in resumed["pending_checks"])
+    actions.extend(dict(reason="decision_pending", action="goal.decide", owner=owner,
+                        decision_id=d["decision_id"]) for d in resumed["pending_decisions"])
+    actions.extend(dict(action="goal.resume", task_id=key, owner=owner) for key in resumed["ready_tasks"])
+    if not actions and state.get("status") != "closed":
+        actions.append(dict(action="goal.resume", owner=owner))
+    latest = db.execute("SELECT metadata FROM events WHERE goal_id=? AND sequence=?",
+                        (state["goal_id"], state["cursor"])).fetchone()
+    event = json.loads(latest[0])
+    outcome = event.get("result") or {}
+    return dict(actions=actions, attempts=attempts, last_result={k: event[k] for k in
+                ("event_id", "kind", "occurred_at", "actor") if k in event}
+                | {k: outcome[k] for k in ("status", "target_sha", "merge_sha", "exit_code") if k in outcome},
+                references=dict(goal_id=state["goal_id"], cursor=state["cursor"],
+                                revision=state["revision"], lead_generation=state["lead_generation"]))
+
+
+def bare_work(identifier, lead=None):
+    return dict(goal_id=identifier, title=identifier, lead=lead, worker_notes=[], changes=[],
+                actions=[], references={})
+
+
+def registered_work(checkout, listing, tasks):
+    if not tasks:
+        return
+    work = {item["goal_id"]: item for item in listing["work"]}
+    raw = changes.git(checkout, "worktree", "list", "--porcelain", "-z").decode("utf-8", "replace")
+    worktrees = {}
+    for block in raw.split("\0\0"):
+        row = dict(line.partition(" ")[::2] for line in block.split("\0") if line)
+        if "worktree" in row:
+            worktrees[Path(row["worktree"]).resolve()] = row
+    for task in tasks:
+        key, branch, owner = (task[k] for k in ("task_id", "branch", "coordinator"))
+        item = work.setdefault(key, bare_work(key, owner))
+        ref = "refs/heads/" + branch
+        registered = Path(task["worktree"]).resolve()
+        observed = worktrees.get(registered, {})
+        tip = changes.git_result(checkout, "show-ref", "--verify", "--hash", ref)
+        item.update(task_id=key, branch=branch, archive_coordinator=owner, worktree=str(registered))
+        item["references"]["task_id"] = key
+        conflicts = []
+        if "goal_id" in item["references"] and item["lead"] != owner:
+            conflicts.append("goal_lead_mismatch")
+        archive = task.get("archive") or {}
+        removal_expected = archive.get("state") == "cleanup_pending" or archive.get("work_removed_after_preservation")
+        absent = not observed and tip.returncode and not registered.exists()
+        if (observed.get("branch") != ref or tip.returncode or not registered.is_dir()) and not (removal_expected and absent):
+            conflicts.append("worktree_ref_unconfirmed")
+        item["assignment"] = dict(status="review_required" if conflicts else "matched",
+                                  recorded_ref=ref, observed_ref=observed.get("branch"),
+                                  head_sha=None if tip.returncode else tip.stdout.decode().strip(),
+                                  conflicts=conflicts)
+        stage = archive_progress(task, item, checkout)
+        item["archive"] = stage
+        if stage:
+            item["actions"].insert(0, stage["next"])
+        if conflicts or not item["actions"]:
+            item["actions"].insert(0, dict(action="task-status", owner=owner,
+                                         reason=conflicts[0] if conflicts else "confirm_registered_session"))
+    listing["work"] = list(work.values())
+    listing["archives"] = [dict(task_id=key, archive=work[key]["archive"]) for key in work if work[key].get("archive")]
+
+
+def archive_progress(task, item, checkout):
+    record = task.get("archive") or {}
+    if not record:
+        return {}
+    state = record["state"]
+    phase = {"accepted": ("integrate", "integrate"), "push_pending": ("publish_product", "publish"),
+             "submission_pending": ("submit_knowledge", "publish"), "cleanup_pending": ("cleanup", "publish"),
+             "archived": ("complete", "publish")}.get(state, ("archive_status", "accept"))
+    if state == "push_pending" and record.get("verified_head") != record.get("integrated"):
+        phase = ("verify", "verify")
+    integrated = record.get("integrated")
+    base = record.get("default") or item.get("delivery", {}).get("target_branch")
+    observation = None
+    if integrated:
+        if not base:
+            base = changes.git_result(checkout, "symbolic-ref", "--short", "HEAD").stdout.decode().strip()
+        if base:
+            observed = changes.git_result(checkout, "merge-base", "--is-ancestor", integrated, "refs/heads/" + base)
+            observation = "reachable" if not observed.returncode else "unconfirmed"
+    knowledge = record.get("knowledge") or {}
+    from .portfolio import reason_code
+    reason = reason_code(record.get("last_error") or
+                         (knowledge.get("status") if state == "submission_pending" else None))
+    action, role = phase if observation != "unconfirmed" else ("confirm_product_ref", "verify")
+    pending = [{key: item[key] for key in ("candidate_path", "candidate_sha256")}
+               for item in knowledge.get("candidates", [])
+               if item["candidate_path"] not in knowledge.get("submitted", {})]
+    return {k: record[k] for k in ("state", "source", "integrated", "verified_head", "product_status")
+            if k in record} | dict(last_error=reason, git_observation=observation,
+                knowledge_status=knowledge.get("status"),
+                pending_candidates=pending if state == "submission_pending" else [],
+                knowledge_decision=(knowledge.get("decision") or {}).get("choice"),
+                next=dict(action=action, reason=reason, owner=task.get("workers", {}).get(role) or task["coordinator"]))
+
+
+def catalog(db):
     if db is None:
         return dict(goals=["FBX-01"], work=[], portfolios=[])
     goals = [r[0] for r in db.execute("SELECT goal_id FROM events GROUP BY goal_id ORDER BY MIN(rowid)")]
     work = []
     restrictions = {}
+    attempts_in_project = list(store.project_attempts(db))
     for goal in goals:
         state = store.snapshot(db, goal)
         restricted = knowledge_review.restricted_references(state)
@@ -327,10 +436,11 @@ def catalog(db, central=None):
         work.append(dict(goal_id=goal, title=state["title"], lead=state.get("lead"), base=state["target_ref"],
                          worker_notes=notes, status=state.get("status"), changes=[
                              {k: change.get(k) for k in ("repository", "pr_id", "merge_sha", "status")}
-                             for change in state.get("changes", [])]))
+                             for change in state.get("changes", [])], **goal_progress(db, state, attempts_in_project)))
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'").fetchone():
         from .delivery import projection
         deliveries = {row[0]: json.loads(row[1]) for row in db.execute("SELECT task,document FROM deliveries")}
+        work.extend(bare_work(key, deliveries[key].get("lead")) for key in sorted(deliveries.keys() - set(goals)))
         for item in work:
             record = deliveries.get(item["goal_id"])
             if record:
@@ -340,10 +450,24 @@ def catalog(db, central=None):
                     "verified_sha", "verified_by", "retry_stage", "cleanup", "publish_product",
                     "repository", "note_decision", "accepted_sha", "target_sha") if k in row}
                 note = record.get("note") or row.get("completion_note") or {}
-                item["delivery"]["completion_note"] = public_note(note, restrictions[item["goal_id"]])
+                item["delivery"]["completion_note"] = public_note(note, restrictions.get(item["goal_id"], ()))
                 proof = row.get("verification_evidence") or {}
                 item["delivery"]["verification_evidence"] = {k: proof[k] for k in ("sha", "exit_code") if k in proof}
-    rows = records(db, central) if central else []
-    for item in rows:
-        item["_restricted"] = restrictions.get(item["owner_goal_id"], set())
-    return dict(goals=goals, work=work, portfolios=rows)
+    leads = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='discovery_leads'").fetchone():
+        leads = [dict(row) for row in db.execute(
+            "SELECT central,project,task,lead_id,host,session FROM discovery_leads ORDER BY central,project,task")]
+    owners = {item["goal_id"]: item for item in work}
+    for lead in leads:
+        key = lead["task"]
+        if key not in owners:
+            owners[key] = bare_work(key, lead["lead_id"])
+            work.append(owners[key])
+        owners[key]["references"]["lead_registration"] = dict(lead, host_observation="unconfirmed")
+        if not owners[key]["actions"] or owners[key]["lead"] != lead["lead_id"]:
+            owners[key]["actions"].insert(0, dict(action="join", owner=lead["lead_id"],
+                                               reason="confirm_registered_session"))
+    portfolio_tables = db.execute("""SELECT 1 FROM sqlite_master
+                                     WHERE name IN ('lead_portfolio', 'lead_portfolio_moves') LIMIT 1""").fetchone()
+    return dict(goals=goals, work=work, portfolios=[], restrictions=restrictions,
+                portfolio_records_present=bool(portfolio_tables))

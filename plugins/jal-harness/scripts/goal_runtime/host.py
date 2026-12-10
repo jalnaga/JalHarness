@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import time
 
@@ -48,6 +49,74 @@ def selected():
     if os.environ.get("CODEX_THREAD_ID"):
         return "codex"
     return "orca"
+
+
+@contextmanager
+def admission_state():
+    home = Path(os.environ.get("JAL_HARNESS_HOME") or Path.home() / ".jal-harness").expanduser()
+    home.mkdir(parents=True, exist_ok=True)
+    with attempt_lock(home / "admission", "shared-host-slots", wait=True):
+        db = sqlite3.connect(home / "goal-host-admission.sqlite3")
+        try:
+            with db:
+                db.execute("""CREATE TABLE IF NOT EXISTS reservation
+                              (host TEXT, launch_key TEXT, dispatch TEXT, PRIMARY KEY(host, launch_key))""")
+                yield db
+        finally:
+            db.close()
+
+
+def shared_pool(family, capabilities):
+    if family in ("codex", "claude") and capabilities.get("capacity_source") == "standalone":
+        return "standalone"
+    if family == "orca" and (capabilities.get("capacity_source") == "Orca worker-start admission"
+                             or capabilities.get("occupancy_source")):
+        return "orca" if capabilities.get("slots") is not None else None
+    if family == "external" and (capabilities.get("total_slots") is not None
+                                 or capabilities.get("available_slots") is not None):
+        raw = os.environ.get("JAL_GOAL_HOST_ARGV", "")
+        argv = json.loads(raw) if raw else []
+        return "external:" + hashlib.sha256(json.dumps(argv).encode()).hexdigest()
+    return None
+
+
+def reserve(checkout, family, key, capabilities):
+    pool = shared_pool(family, capabilities)
+    if not pool:
+        return True
+    with admission_state() as db:
+        rows = db.execute("SELECT launch_key, dispatch FROM reservation WHERE host=?", (pool,)).fetchall()
+        if any(key == reserved for reserved, _ in rows):
+            return True
+        dynamic = family == "orca" or "available_slots" in capabilities or "occupancy_source" in capabilities
+        fresh = call(checkout, {"action": "capabilities"}, family=family) if dynamic else capabilities
+        if fresh.get("status") in ("unknown", "failed"):
+            raise ValueError("host_capabilities_unavailable")
+        total = fresh.get("total_slots")
+        if total is None:
+            total = fresh.get("slots")
+        free = fresh.get("available_slots")
+        if family == "orca" and total is not None and free is None:
+            raise ValueError("host_occupancy_unconfirmed")
+        active = set(fresh.get("active_dispatch_ids", []))
+        outstanding = sum(dispatch not in active for _, dispatch in rows)
+        if free is None and total is None:
+            return True
+        if (free if free is not None else total) <= outstanding:
+            return False
+        db.execute("INSERT INTO reservation VALUES (?,?,NULL)", (pool, key))
+    return True
+
+
+def reservation_receipt(pool, key, status, observed):
+    dispatch = observed.get("dispatch_id")
+    if status not in ("completed", "failed") and not dispatch:
+        return
+    with admission_state() as db:
+        if status in ("completed", "failed"):
+            db.execute("DELETE FROM reservation WHERE host=? AND launch_key=?", (pool, key))
+        else:
+            db.execute("UPDATE reservation SET dispatch=? WHERE host=? AND launch_key=?", (dispatch, pool, key))
 
 
 def call(checkout, packet, variable="JAL_GOAL_HOST_ARGV", *, family=None):

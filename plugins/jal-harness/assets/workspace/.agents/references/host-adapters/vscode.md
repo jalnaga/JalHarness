@@ -21,7 +21,7 @@ status: "stable"
 
 사용자의 명시적 작업 코디네이터 지정 후 호스트가 독립 worktree를 준비하고 공용 task-start preview/apply로 범위와 지침을 고정한다. task-status의 guidance.root를 지시서 본문 경로로 전달한다. 테스터 종료 확인 후 별도 구현자를 배정하며 부모 범위의 하위 worktree는 --parent-task로 배정한다. 워커는 자동 승격하지 않는다.
 
-“아카이빙 해” 요청은 workflow.md의 묶음 승인 범위를 대조하고 archive preview/apply에 실제 검증 JSON argv를 넘긴다. 사용 중인 작업 위치는 호스트에서 먼저 기준 checkout으로 옮기고 해당 세션 종료·사용자 프로세스 부재를 확인한다. 호스트가 자원을 관리하면 해당 관리 API의 정리 receipt를 사용하고 Git CLI와 이중 관리하지 않는다. 이동·종료·정리를 확인할 기능이 없으면 해당 자원을 보존하고 재개 책임을 보고한다. 기본 main/master 통합·재검증·origin push 확인과 지속 정책 범위 후보 PR은 같은 승인 안에서 수행하며 실패는 push_pending/submission_pending으로 구분한다. 실제 호스트 동작 증거는 문서·Git fixture 통과와 구분한다.
+신규 작업의 “아카이빙 해”는 workflow.md의 최종 확인을 준비한다. 등록된 대화의 사용자 응답을 호스트에서 확인한 뒤 archive preview/apply에 실제 검증 JSON argv를 넘긴다. 호스트가 사용자 이벤트 출처를 확인할 수 없으면 확인 대기로 남긴다. 사용 중인 작업 위치는 호스트에서 먼저 기준 checkout으로 옮기고 해당 세션 종료·사용자 프로세스 부재를 확인한다. 호스트가 자원을 관리하면 해당 관리 API의 정리 receipt를 사용하고 Git CLI와 이중 관리하지 않는다. 이동·종료·정리를 확인할 기능이 없으면 해당 자원을 보존하고 재개 책임을 보고한다. 승인한 기본 ref 반영·재검증·origin push 확인과 범위 내 후보 PR은 같은 승인으로 재개하며 실패는 push_pending/submission_pending으로 구분한다. 실제 호스트 동작 증거는 문서·Git fixture 통과와 구분한다.
 
 중앙 “지식 정리 해”는 승인된 의미 검토·접수·승격·knowledge-check·merge·검증 후 knowledge-cleanup preview/apply로 끝낸다. 열린 PR·새 tip·다른 소유 ref와 작업은 보존한다.
 

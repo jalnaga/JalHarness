@@ -70,7 +70,18 @@ def call(work, action, repository, base, head, **options):
             gh(work, "pr", "ready", number, *repo, "--undo")
         elif action == "merge":
             gh(work, "pr", "merge", number, *repo, "--merge", "--match-head-commit", options["head_sha"])
-    return normalize(json.loads(gh(work, "pr", "view", number, *repo, *detail)))
+    observed = normalize(json.loads(gh(work, "pr", "view", number, *repo, *detail)))
+    if action == "final_observe" and observed["state"] == "open":
+        # GitHub의 기본 API에서 head 조건은 제공하지만 base와 함께 잠그지는 않는다.
+        observed.update(atomic_pair=False, required_reviews_satisfied=observed["review_decision"] == "APPROVED")
+        try:
+            checks = json.loads(gh(work, "pr", "checks", number, *repo, "--required", "--json", "bucket,name"))
+            latest = normalize(json.loads(gh(work, "pr", "view", number, *repo, *detail)))
+            unchanged = all(latest[key] == observed[key] for key in ("base_sha", "head_sha", "state", "draft"))
+            observed["required_checks_satisfied"] = bool(checks) and unchanged and all(c["bucket"] == "pass" for c in checks)
+        except (GoalError, ValueError, KeyError, TypeError):
+            observed["required_checks_satisfied"] = False
+    return observed
 
 
 def check(pr, repository, base, head, number=None, sha=None):

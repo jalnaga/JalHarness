@@ -111,31 +111,45 @@ def transaction(path, write):
         db.row_factory = sqlite3.Row
         with db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
-                if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
-                    raise GoalError("unsupported_schema_version")
-                if not write:
-                    raise GoalError("goal_not_found")
-                db.execute("CREATE TABLE project (project_id TEXT PRIMARY KEY NOT NULL)")
-                db.execute("INSERT INTO project VALUES (?)", (str(uuid4()),))
-                db.execute("""
-                    CREATE TABLE events (
-                        goal_id TEXT NOT NULL,
-                        sequence INTEGER NOT NULL,
-                        operation_id TEXT NOT NULL,
-                        kind TEXT NOT NULL,
-                        request TEXT NOT NULL,
-                        metadata TEXT NOT NULL,
-                        snapshot TEXT NOT NULL,
-                        PRIMARY KEY (goal_id, sequence),
-                        UNIQUE (goal_id, operation_id)
-                    )
-                """)
-                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            elif version not in (SCHEMA_VERSION, 2):
-                raise GoalError("unsupported_schema_version")
+            try:
+                check_schema(db, write)
+            except sqlite3.OperationalError as exc:
+                if write or getattr(exc, "sqlite_errorname", None) != "SQLITE_READONLY_ROLLBACK":
+                    raise
+                db.rollback()
+                # 중단된 쓰기의 저널 복구만 SQLite에 맡긴 뒤 읽기 스냅숏을 다시 엽니다.
+                with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=30)) as recovery:
+                    recovery.execute("PRAGMA query_only=ON")
+                    recovery.execute("PRAGMA user_version").fetchone()
+                db.execute("BEGIN")
+                check_schema(db, False)
             yield db
+
+
+def check_schema(db, write, schema="main"):
+    version = db.execute(f"PRAGMA {schema}.user_version").fetchone()[0]
+    if version in (SCHEMA_VERSION, 2):
+        return
+    if version != 0 or db.execute(f"SELECT 1 FROM {schema}.sqlite_master LIMIT 1").fetchone():
+        raise GoalError("unsupported_schema_version")
+    if not write:
+        raise GoalError("goal_not_found")
+    db.execute(f"CREATE TABLE {schema}.project (project_id TEXT PRIMARY KEY NOT NULL)")
+    db.execute(f"INSERT INTO {schema}.project VALUES (?)", (str(uuid4()),))
+    db.execute(f"""
+        CREATE TABLE {schema}.events (
+            goal_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL,
+            operation_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            request TEXT NOT NULL,
+            metadata TEXT NOT NULL,
+            snapshot TEXT NOT NULL,
+            PRIMARY KEY (goal_id, sequence),
+            UNIQUE (goal_id, operation_id)
+        )
+    """)
+    db.execute(f"PRAGMA {schema}.user_version = {SCHEMA_VERSION}")
 
 
 def snapshot(db, goal_id, cursor=None):
@@ -341,6 +355,8 @@ def mutate(db, operation, request, checkout=None):
             state.setdefault("criterion_reports", []).append(dict(request))
         elif operation == "goal.close":
             workers.require_lead(state, request)
+            if state.get("single_repo"):
+                raise GoalError("resume_single_repo_for_completion")
             if request["target_ref"] != state["final_ref"]:
                 raise GoalError("wrong_final_ref")
             reports = {r["criterion_id"]: r for r in state.get("criterion_reports", [])
@@ -367,6 +383,10 @@ def launch(path, checkout, operation, req):
     with host.attempt_lock(path, req["attempt_id"]):
         with transaction(path, True) as db:
             state = current_state(db, req["goal_id"])
+            family = state.get("run_host")
+            if not family and "run_request" in state:
+                family = "external" if "JAL_GOAL_HOST_ARGV" in os.environ else "orca"
+            caps = state.get("capabilities", {})
             workers.require_lead(state, req)
             check_pending(state, operation, req)
             a = workers.attempt_for(state, req, active=False)
@@ -392,6 +412,12 @@ def launch(path, checkout, operation, req):
                 workers.require_available(state, a, project_attempts(db), a["attempt_id"])
                 if any(x.get("launch_key") == req["launch_key"] for x in project_attempts(db)):
                     raise GoalError("launch_key_conflict")
+                pool = host.shared_pool(family, caps)
+                if pool:
+                    reservation_key = json.dumps([str(path), req["launch_key"]])
+                    if not host.reserve(checkout, family, reservation_key, caps):
+                        return {**receipt(state), "attempt_id": a["attempt_id"], "launch_status": "waiting_capacity"}
+                    a["host_reservation"] = [pool, reservation_key]
                 a.update(launch_key=req["launch_key"], launch_status="unconfirmed")
                 action = "start"
             elif a["launch_key"] != req["launch_key"]:
@@ -400,8 +426,12 @@ def launch(path, checkout, operation, req):
                 key: a[key] for key in (*workers.ASSIGNMENT, "attempt_id", "generation")})
             if "context" in a:
                 packet["assignment"].update(a["context"])
-                packet["assignment"]["notes"] = [n for n in state["notes"] if any(
-                    r["task_id"] == a["task_id"] and r["status"] != "resolved" for r in n["recipients"])]
+                target = a["context"].get("notice_task", a["task_id"])
+                packet["assignment"]["notes"] = workers.pending_notes(state, target)
+                if target != a["task_id"]:
+                    packet["assignment"]["notes"] = [n for n in packet["assignment"]["notes"] if n.get("notice")]
+                if action == "start":
+                    a["launch_notices"] = [n["note_id"] for n in packet["assignment"]["notes"] if n.get("notice")]
                 current = workers.latest(state)
                 packet["assignment"]["peers"] = [
                     dict(task_id=t["task_id"], name=t["name"], deliverable=t.get("deliverable"),
@@ -416,6 +446,19 @@ def launch(path, checkout, operation, req):
                     raise GoalError("delivery_checkout_mismatch")
                 packet["assignment"].update(delivery_worktree=delivery["worktree"], delivery_branch=delivery["feature_branch"],
                                             project_id=delivery["project"], lead_id=delivery["lead"])
+                if state.get("single_repo"):
+                    packet["assignment"]["single_repo"] = True
+                    if action == "start" and family in ("orca", "claude", "codex"):
+                        a["assignment_guide_version"] = 1
+                    if a.get("assignment_guide_version"):
+                        packet["assignment"]["assignment_guide_version"] = a["assignment_guide_version"]
+                    if action == "start" and family == "orca":
+                        a["question_session"] = os.environ.get("ORCA_AGENT_SESSION_ID") or os.environ.get("ORCA_TERMINAL_HANDLE")
+                    packet["assignment"]["question_session"] = a.get("question_session")
+                    if a.get("context", {}).get("workspace") == "separate" and a["scope"]:
+                        from .project_review import worker_checkout
+                        work, branch = worker_checkout(delivery, a, create=True)
+                        packet["assignment"].update(delivery_worktree=str(work), delivery_branch=branch)
                 if a["role"] == "accept" and state.get("run_host") in ("claude", "codex"):
                     from .review_units import TEXT_CHECKS
 
@@ -423,7 +466,9 @@ def launch(path, checkout, operation, req):
                     checks = {}
                     for predecessor in a["prior_evidence"]:
                         predecessor_attempt = current.get(predecessor, {})
-                        check_receipt = predecessor_attempt.get("host_receipt", {}).get("verification")
+                        check_receipt = state.get("delivery_review_checks", {}).get(predecessor_attempt.get("attempt_id"))
+                        if check_receipt is None:
+                            check_receipt = predecessor_attempt.get("host_receipt", {}).get("verification")
                         if (predecessor_attempt.get("status") == "completed" and isinstance(check_receipt, dict)
                                 and check_receipt.get("head_sha") == a["base_sha"] and check_receipt.get("exit_code") == 0
                                 and isinstance(check_receipt.get("command"), list) and check_receipt["command"]
@@ -441,10 +486,8 @@ def launch(path, checkout, operation, req):
                 intent = dict(req, operation_id=str(uuid4()), requested_operation=req["operation_id"],
                               host_action=action)
                 append_event(db, "worker.host_intent", intent, state, {})
-        family = state.get("run_host")
-        if not family and "run_request" in state:
-            family = "external" if "JAL_GOAL_HOST_ARGV" in os.environ else "orca"
-        observed = host.call(checkout, packet, family=family)
+        work = packet["assignment"].get("delivery_worktree", checkout)
+        observed = host.call(work, packet, family=family)
         with transaction(path, True) as db:
             state = current_state(db, req["goal_id"])
             a = workers.attempt_for(state, req, active=False)
@@ -452,6 +495,8 @@ def launch(path, checkout, operation, req):
             if session and any(x.get("session_id") == session and x["attempt_id"] != a["attempt_id"]
                                for x in project_attempts(db)):
                 status, session = "unconfirmed", None
+            if a.get("host_reservation"):
+                host.reservation_receipt(*a["host_reservation"], status, observed)
             if prior and a.get("host_receipt") == observed and a["launch_status"] == status:
                 return {**receipt(state), "attempt_id": a["attempt_id"], "launch_status": status,
                         "host_action": action, "host_receipt": observed}
@@ -477,6 +522,8 @@ def launch(path, checkout, operation, req):
                 event = "worker.host_observed"
             if ("context" in a and a["status"] == "assigned" and status in ("running", "completed")
                     and session and observed == a["host_receipt"]):
+                sent = {n["note_id"] for n in packet["assignment"].get("notes", []) if n.get("notice")}
+                record_notice_delivery(state, a, sent if family == "orca" else a.get("launch_notices", []), session)
                 if observed.get("survey_finished") is True:
                     a["survey_finished"] = True
                 a.pop("message_warning", None)
@@ -512,15 +559,32 @@ def record_messages(db, state, attempt, report):
         if not db.execute("SELECT 1 FROM events WHERE goal_id=? AND operation_id=? AND kind='note.publish'",
                           (req["goal_id"], req["operation_id"])).fetchone():
             mutate(db, "note.publish", req)
-    for response in [*report.get("applied_notes", []), *report.get("ignored_notes", [])]:
+    replies = [(r, "applied") for r in report.get("applied_notes", [])]
+    replies.extend((r, "retained") for r in report.get("ignored_notes", []))
+    for response, disposition in replies:
         note = response["note_id"]
+        notice = workers.find(state["notes"], "note_id", note)
         for op in ("note.read", "note.respond"):
             req = dict(common, task_id=attempt["task_id"], note_id=note,
                        operation_id=attempt["attempt_id"] + ":" + op + ":" + note)
             if op == "note.respond":
                 req.update(body=response["body"], evidence_ref=response["evidence_ref"])
+                if notice.get("notice"):
+                    req["disposition"] = disposition
             workers.validate(op, req)
             mutate(db, op, req)
+
+
+def record_notice_delivery(state, attempt, sent, session):
+    target = attempt["context"].get("notice_task", attempt["task_id"])
+    for note in workers.pending_notes(state, target):
+        if note["note_id"] not in sent:
+            continue
+        recipient = workers.find(note["recipients"], "task_id", target)
+        recipient.setdefault("deliveries", {}).setdefault(attempt["attempt_id"], dict(
+            session_id=session, at=workers.now()))
+        if recipient["status"] == "published":
+            recipient["status"] = "delivered"
 
 
 def dependency_state(path, checkout, operation, request):
@@ -544,7 +608,14 @@ def dependency_state(path, checkout, operation, request):
         return workers.resume(state, page, attempts, changes.pending_changes(checkout, state))
 
 
-def execute(checkout, operation, request):
+def execute(checkout, operation, request, *, path=None):
+    if operation == "review.doctor":
+        from .review_environment import doctor
+        return doctor(checkout, request)
+    if operation.startswith("review."):
+        from . import project_review
+        if operation in project_review.OPERATIONS:
+            return project_review.execute(checkout, operation, request)
     if operation == "goal.decide":
         workers.validate("decision.resolve", request)
         return execute(checkout, "decision.resolve", request)
@@ -576,14 +647,14 @@ def execute(checkout, operation, request):
         workers.validate(operation, request)
     else:
         validate(operation, request)
-    path = database_path(checkout, create=operation not in ("goal.events", "goal.snapshot", "goal.resume"))
+    path = path or database_path(checkout, create=operation not in ("goal.events", "goal.snapshot", "goal.resume"))
     if operation in ("task.claim", "task.handoff", "worker.launch", "goal.resume"):
         result = dependency_state(path, checkout, operation, request)
         if operation == "goal.resume":
             return result
     if operation in ("worker.launch", "worker.reconcile"):
         return launch(path, checkout, operation, request)
-    if operation in ("plan.revise", "lead.transfer", *changes.OPERATIONS):
+    if operation in ("plan.revise", "lead.transfer", "notice.publish", *changes.OPERATIONS):
         with host.attempt_lock(path, "goal-change:" + request["goal_id"]):
             if operation.startswith("change."):
                 return changes.change_request(path, checkout, operation, request)

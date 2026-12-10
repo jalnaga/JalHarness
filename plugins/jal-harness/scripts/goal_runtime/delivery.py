@@ -1,5 +1,6 @@
 """프로젝트 DB에서 리드 배정과 제품 전달 상태를 관리한다."""
 import json
+import os
 import re
 import subprocess
 import sys
@@ -55,8 +56,8 @@ def projection(row):
     return dict(result, product_pr=pr, pr_id=row.get("number"), completion_note=visible, note_id=note.get("note_id"))
 
 
-def save(row, *, note_decision=None):
-    with store.transaction(store.database_path(row["checkout"]), True) as db:
+def save(row, *, note_decision=None, path=None):
+    with store.transaction(path or store.database_path(row["checkout"]), True) as db:
         db.execute("CREATE TABLE IF NOT EXISTS deliveries(task TEXT PRIMARY KEY,document TEXT NOT NULL)")
         saved = read(db, row["task"])
         updated = dict(row)
@@ -85,9 +86,34 @@ def remote_identity(checkout, publishing):
     return repository(address)
 
 
+def target_base(base, options):
+    if "origin" not in git(base, "remote").splitlines():
+        if options["publish_product"]:
+            raise GoalError("publication_requires_origin")
+        ref = git(base, "symbolic-ref", "HEAD")
+        if not ref.startswith("refs/heads/") or ref.startswith("refs/heads/feature/"):
+            raise GoalError("local_default_unknown")
+        return ref.removeprefix("refs/heads/"), git(base, "rev-parse", ref)
+    if remote_identity(base, options["publish_product"]) != options["repository"]:
+        raise GoalError("wrong_repository")
+    refs = git(base, "ls-remote", "--symref", "origin", "HEAD")
+    target = re.fullmatch(r"ref: refs/heads/([^\s]+)\s+HEAD\s+([a-f0-9]{40,64})\s+HEAD", refs)
+    if not target:
+        raise GoalError("remote_default_unknown")
+    # FETCH_HEAD는 다른 작업의 fetch와 공유되므로 결과 비교에 사용하지 않는다.
+    git(base, "fetch", "--no-tags", "--no-write-fetch-head", "origin", target[2])
+    if git(base, "ls-remote", "--symref", "origin", "HEAD") != refs:
+        raise GoalError("remote_default_changed")
+    return target[1], target[2]
+
+
 def register(row):
+    from task_workflow import Tasks, locked
+    from .knowledge import workflow
+
     base = row["checkout"]
-    existing = json.loads(run_cli(base, "task-status", base, "--json"))["tasks"]
+    tasks = Tasks(SimpleNamespace(target=base, task=row["task"], command="task-status"), workflow())
+    existing = tasks.read()["tasks"]
     previous = next((t for t in existing if t["task_id"] == row["task"]), None)
     if previous:
         if (previous["coordinator"] != row["lead"] or previous["branch"] != row["feature_branch"]
@@ -95,9 +121,6 @@ def register(row):
                 or sorted(previous["scopes"]) != sorted(row["scope"])):
             raise GoalError("delivery_owner_conflict")
         if not previous.get("product_delivery"):
-            from task_workflow import Tasks, locked
-            from .knowledge import workflow
-            tasks = Tasks(SimpleNamespace(target=base, task=row["task"], command="task-status"), workflow())
             with locked(tasks.lock):
                 data = tasks.read()
                 current = tasks.task(data)
@@ -118,42 +141,55 @@ def register(row):
 
 def ensure_work(row):
     work = Path(row["worktree"])
-    if (git(work, "branch", "--show-current") != row["feature_branch"] or
-            Path(git(work, "rev-parse", "--show-toplevel")).resolve() != work or
-            store.common_directory(work) != store.common_directory(row["checkout"])):
+    identity = git(work, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+                   "--symbolic-full-name", "HEAD").splitlines()
+    if (len(identity) != 3 or identity[2] != "refs/heads/" + row["feature_branch"] or
+            Path(identity[0]).resolve() != work or
+            Path(identity[1]).resolve() != store.common_directory(row["checkout"])):
         raise GoalError("delivery_checkout_mismatch")
     return work
 
 
 def run(checkout, request, on_goal_created=None, *, prepare_only=False):
     from . import flow
-    fields(request, ("goal_id", "actor", "delivery", "request"), ("model", "effort"))
+    fields(request, ("goal_id", "actor", "delivery", "request"), ("model", "effort", "plan_only"))
+    if "plan_only" in request and type(request["plan_only"]) is not bool:
+        raise GoalError("invalid_request")
     task, actor, options = request["goal_id"], request["actor"], request["delivery"]
-    fields(options, ("repository", "scope", "publish_product"))
+    fields(options, ("repository", "scope", "publish_product"), ("branch", "workflow"))
     if not isinstance(task, str) or not re.fullmatch(r"[\w][\w.-]*", task, re.ASCII):
         raise GoalError("invalid_task")
     text(actor)
+    text(options["repository"])
+    if "workflow" in options and options["workflow"] != "single-repo":
+        raise GoalError("invalid_delivery_workflow")
+    branch = options.get("branch", "feature/" + task)
+    if (not isinstance(branch, str) or not branch.startswith("feature/") or
+            changes.git_result(checkout, "check-ref-format", "refs/heads/" + branch).returncode):
+        raise GoalError("invalid_feature_branch")
     if not isinstance(options["scope"], list) or not options["scope"] or type(options["publish_product"]) != bool:
         raise GoalError("invalid_request")
     for scope in options["scope"]:
+        text(scope)
         workers.path_parts(scope)
     invoked = Path(checkout).resolve()
-    ownership = json.loads(run_cli(invoked, "task-status", invoked, "--json"))
-    base = Path(ownership["base_checkout"]).resolve()
-    path = store.database_path(base, create=True)
+    path = store.database_path(invoked, create=True)
     with host.attempt_lock(path, "delivery:" + task, wait=True):
-        row = status(base, task)
+        with store.transaction(path, True) as db:
+            row = read(db, task)
         if row is None:
-            remote = remote_identity(base, options["publish_product"])
-            if remote != options["repository"]:
-                raise GoalError("wrong_repository")
-            refs = git(base, "ls-remote", "--symref", "origin", "HEAD")
-            target = re.fullmatch(r"ref: refs/heads/([^\s]+)\s+HEAD\s+([a-f0-9]{40,64})\s+HEAD", refs)
-            if not target:
-                raise GoalError("remote_default_unknown")
-            git(base, "fetch", "--no-tags", "origin", "refs/heads/" + target[1])
-            if git(base, "rev-parse", "FETCH_HEAD") != target[2]:
-                raise GoalError("remote_default_changed")
+            ownership = json.loads(run_cli(invoked, "task-status", invoked, "--json"))
+            base = Path(ownership["base_checkout"]).resolve()
+            existing = next((t for t in ownership["tasks"] if t["task_id"] == task), None)
+            if invoked != base and (not existing or Path(existing["worktree"]).resolve() != invoked or
+                                    existing["coordinator"] != actor):
+                raise GoalError("delivery_owner_conflict")
+            branch_exists = changes.git_result(base, "show-ref", "--verify", "--quiet", "refs/heads/" + branch)
+            if branch_exists.returncode not in (0, 1):
+                raise GoalError("git_observation_failed")
+            if not existing and branch_exists.returncode == 0:
+                raise GoalError("feature_branch_owned: choose a common branch in the plan")
+            target_branch, base_sha = target_base(base, options)
             manifest = json.loads((base / ".jal-harness/project.json").read_bytes())
             with store.transaction(path, True) as db:
                 if store.latest_cursor(db, task):
@@ -168,19 +204,21 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
                        central_id=manifest.get("central_id"), central_remote=manifest.get("central_remote"),
                        checkout=str(base), initial_checkout=str(invoked),
                        checkout_head=git(invoked, "rev-parse", "HEAD"),
-                       worktree=str(base.parent / (base.name + "-" + suffix)), feature_branch="feature/" + task + "-" + suffix,
-                       base_sha=target[2], target_branch=target[1], lead=actor, status="allocating", **options)
-            existing = next((t for t in ownership["tasks"] if t["task_id"] == task), None)
+                       worktree=str(base.parent / (base.name + "-" + suffix)), feature_branch=branch,
+                       base_sha=base_sha, target_branch=target_branch, lead=actor, status="allocating", **options)
+            row["single_repo"] = options.get("workflow") == "single-repo" or not options["publish_product"]
             if existing:
                 row.update(worktree=existing["worktree"], feature_branch=existing["branch"])
                 if (existing["coordinator"] != actor or sorted(existing["scopes"]) != sorted(options["scope"])
-                        or existing.get("archive") or git(ensure_work(row), "rev-parse", "HEAD") != target[2]):
+                        or existing.get("archive") or ("branch" in options and branch != existing["branch"])
+                        or git(ensure_work(row), "rev-parse", "HEAD") != base_sha):
                     raise GoalError("delivery_assignment_changed")
-            save(row)
-        if (row["lead"] != actor or any(row[k] != v for k, v in options.items())
+            save(row, path=path)
+        if (row["lead"] != actor or any(row.get(k) != options.get(k) for k in
+                                       ("repository", "scope", "publish_product", "branch", "workflow"))
                 or str(invoked) not in (row["checkout"], row["worktree"], row.get("initial_checkout"))):
             raise GoalError("delivery_owner_conflict")
-        payload = {k: v for k, v in request.items() if k not in ("delivery", "actor")}
+        payload = {k: v for k, v in request.items() if k not in ("delivery", "actor", "plan_only")}
         if row["status"] == "archived":
             with store.transaction(path, False) as db:
                 state = store.current_state(db, task)
@@ -188,29 +226,33 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
                 raise GoalError("goal_request_conflict")
             return dict(state.get("run_result", {}), **projection(row))
         if row["status"] == "allocating":
+            base = Path(row["checkout"])
             if not Path(row["worktree"]).exists():
-                git(base, "worktree", "add", "-b", row["feature_branch"], row["worktree"], row["base_sha"])
+                git(base, "-c", "core.hooksPath=" + os.devnull, "worktree", "add", "-b",
+                    row["feature_branch"], row["worktree"], row["base_sha"])
             ensure_work(row)
             try:
                 register(row)
             except GoalError as exc:
                 row["last_error"] = str(exc)
-                save(row)
+                save(row, path=path)
                 raise
             row.pop("last_error", None)
             row["status"] = "active"
-            save(row)
+            save(row, path=path)
         work = ensure_work(row)
         if prepare_only:
             return projection(row)
         try:
-            result = flow.run(work, payload, on_goal_created, delivery=row)
+            result = flow.run(work, payload, on_goal_created, delivery=row, plan_only=request.get("plan_only", False),
+                              path=path)
         except GoalError as exc:
             if not row.get("ready_intent"):
                 row["last_error"] = str(exc)
-                save(row)
+                save(row, path=path)
             raise
-        return dict(result, **projection(status(base, task) or row))
+        with store.transaction(path, False) as db:
+            return dict(result, **projection(read(db, task) or row))
 
 
 def commit(row):
@@ -223,7 +265,8 @@ def commit(row):
     git(work, "merge-base", "--is-ancestor", row["base_sha"], sha)
     if sha == row["base_sha"]:
         raise GoalError("empty_product_change")
-    if remote_identity(work, row["publish_product"]) != row["repository"]:
+    if ((row["publish_product"] or "origin" in git(work, "remote").splitlines()) and
+            remote_identity(work, row["publish_product"]) != row["repository"]):
         raise GoalError("wrong_repository")
     row["local_head_sha"] = sha
     if not row["publish_product"]:

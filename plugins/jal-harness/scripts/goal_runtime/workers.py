@@ -4,7 +4,7 @@ import os
 from pathlib import PureWindowsPath
 from uuid import uuid4
 
-from .plan import DELIVERY_PLAN_HOSTS, GoalError, fields, integer, scope, text
+from .plan import DELIVERY_PLAN_HOSTS, GoalError, fields, integer, scope, text, verification_argv
 
 
 ASSIGNMENT = "task_id worker_id role scope base_sha prior_evidence completion".split()
@@ -20,6 +20,7 @@ OPERATIONS = {
     "note.publish": [*TOKEN, "recipients", "body", "evidence_ref"],
     "note.read": [*TOKEN, "task_id", "note_id"],
     "note.respond": [*TOKEN, "task_id", "note_id", "body", "evidence_ref"],
+    "notice.publish": [LEAD, "recipients", "body", "evidence_ref", "required"],
     "decision.request": [*TOKEN, "task_id", "body", "evidence_ref"],
     "decision.resolve": [LEAD, "decision_id", "body", "evidence_ref"],
     "lead.transfer": ["expected_generation", "new_lead"],
@@ -32,11 +33,17 @@ def now():
 
 def validate(operation, request):
     required = ["goal_id", "actor", "operation_id", *OPERATIONS[operation]]
-    fields(request, required, ("context",) if operation == "task.claim" else ())
+    optional = {"task.claim": ("context",), "note.respond": ("disposition",)}
+    fields(request, required, optional.get(operation, ()))
+    if "disposition" in request and request["disposition"] not in ("applied", "retained"):
+        raise GoalError("invalid_note_disposition")
     if "context" in request:
         context = request["context"]
         fields(context, ("request", "requested", "model_reason", "inputs", "notes", "name", "verification",
-                         "deliverable", "pr_unit", "recipients", "sharing_rule", "resource_limits"), ("knowledge",))
+                         "deliverable", "pr_unit", "recipients", "sharing_rule", "resource_limits"),
+               ("knowledge", "verification_argv", "workspace", "notice_task"))
+        if "verification_argv" in context:
+            verification_argv(context["verification_argv"])
         for key in ("request", "model_reason", "name", "verification", "deliverable", "sharing_rule"):
             text(context[key])
         if not isinstance(context["inputs"], dict) or not isinstance(context["notes"], list):
@@ -51,6 +58,9 @@ def validate(operation, request):
         value = request[key]
         if key in ("expected_generation", "generation", LEAD):
             integer(value, 0 if key == "expected_generation" else 1)
+        elif key == "required":
+            if type(value) is not bool:
+                raise GoalError("invalid_request")
         elif key in ("scope", "prior_evidence", "recipients"):
             scope(value)
         else:
@@ -115,7 +125,9 @@ def attempt_for(state, req, *, worker=False, active=True):
 
 
 def latest(state):
-    return {a["task_id"]: a for a in state["attempts"]}
+    current = dict(state.get("lead_results", {}))
+    current.update({a["task_id"]: a for a in state["attempts"]})
+    return current
 
 
 def pending_notes(state, task_id):
@@ -123,11 +135,19 @@ def pending_notes(state, task_id):
         r["status"] != "resolved" and r["task_id"] == task_id for r in n["recipients"])]
 
 
+def pending_notices(state, task_id):
+    return [n for n in pending_notes(state, task_id) if n.get("required") is True]
+
+
+def blocking_notes(state, task_id):
+    return [n for n in pending_notes(state, task_id) if not n.get("notice") or n.get("required")]
+
+
 def needs_recheck(state, attempt, current):
     if attempt.get("status") != "completed" or attempt["scope"] or "context" not in attempt:
         return False
     initial = {n["note_id"] for n in attempt["context"]["notes"]}
-    if any(n["note_id"] not in initial for n in pending_notes(state, attempt["task_id"])):
+    if any(n["note_id"] not in initial for n in blocking_notes(state, attempt["task_id"])):
         return True
     inputs = attempt["context"]["inputs"]
     return any(e["successor"] == attempt["task_id"] and
@@ -180,8 +200,11 @@ def plan_block(state, task, current):
             complete = current.get(predecessor, {}).get("status") == "completed"
             if "required_ref" in dep:
                 complete = reached(state, dep)
+            elif complete and before.get("pr_unit") and "run_request" in state and not state.get("delivery_worktree"):
+                from .review_units import result_check
+                complete = result_check(state, before, current[predecessor]) is not None
             if before["status"] == "cancelled" or not complete or (
-                    "run_request" in state and pending_notes(state, predecessor)):
+                    "run_request" in state and blocking_notes(state, predecessor)):
                 return "dependency:" + predecessor
     return None
 
@@ -189,6 +212,15 @@ def plan_block(state, task, current):
 def assign(state, op, req, project_attempts):
     require_lead(state, req)
     task = find(state["tasks"], "task_id", req["task_id"])
+    if "run_request" in state and task.get("verification_argv") != req.get("context", {}).get("verification_argv"):
+        raise GoalError("verification_command_mismatch")
+    if state.get("single_repo"):
+        context = req.get("context", {})
+        if (task.get("workspace", "shared") != context.get("workspace", "shared") or
+                task.get("notice_task") != context.get("notice_task") or req["scope"] != task["scope"]):
+            raise GoalError("delivery_assignment_plan_mismatch")
+        if any(overlaps(lead["scope"], req["scope"]) for lead in state.get("additional_leads", {}).values()):
+            raise GoalError("additional_lead_scope")
     if state.get("delivery_worktree") and state.get("run_host") in DELIVERY_PLAN_HOSTS:
         if req["role"] != task.get("role") or req["scope"] != task["scope"]:
             raise GoalError("delivery_assignment_plan_mismatch")
@@ -242,13 +274,35 @@ def mutate(state, op, req, project_attempts):
         decision = find(state["decisions"], "decision_id", req["decision_id"])
         if decision["status"] != "pending":
             raise GoalError("decision_resolved")
+        if "review_approval" in decision:
+            from .review_units import validate_approval
+            validate_approval(state, decision, req["body"])
         decision.update(status="resolved", response=req["body"], resolved_by=req["actor"],
                         response_evidence_ref=req["evidence_ref"], resolved_at=now())
+        if "review_approval" in decision:
+            decision["resolved_lead_generation"] = req[LEAD]
         return {}
+    if op == "notice.publish":
+        require_lead(state, req)
+        ids = req["recipients"]
+        if state.get("status") == "closed" or not ids or len(ids) != len(set(ids)):
+            raise GoalError("invalid_recipients")
+        for key in ids:
+            find(state["tasks"], "task_id", key)
+        identifier = str(uuid4())
+        state["notes"].append(dict(note_id=identifier, notice=True, actor=req["actor"],
+                                   lead_generation=req[LEAD], required=req["required"],
+                                   published_at=now(), body=req["body"], evidence_ref=req["evidence_ref"],
+                                   recipients=[dict(task_id=key, status="published") for key in ids]))
+        return {"note_id": identifier}
     attempt = attempt_for(state, req, worker=True, active=op != "worker.report")
     if op == "worker.report":
         if "report" in attempt or req["outcome"] not in ("completed", "failed", "blocked"):
             raise GoalError("invalid_report")
+        if state.get("single_repo") and attempt["scope"] and req["outcome"] == "completed":
+            from .project_review import review_ready
+            if not review_ready(state, attempt):
+                raise GoalError("required_review_evidence_missing")
         attempt["report"] = {k: req[k] for k in ("outcome", "evidence_ref", "actor")}
         if attempt["status"] == "assigned":
             attempt.update(status=req["outcome"], ended_at=now())
@@ -274,11 +328,18 @@ def mutate(state, op, req, project_attempts):
                                    recipients=[dict(task_id=i, status="delivered") for i in ids]))
         return {"note_id": identifier}
     note = find(state["notes"], "note_id", req["note_id"])
-    recipient = find(note["recipients"], "task_id", req["task_id"])
+    target = attempt.get("context", {}).get("notice_task", req["task_id"]) if note.get("notice") else req["task_id"]
+    recipient = find(note["recipients"], "task_id", target)
+    if note.get("notice") and attempt["attempt_id"] not in recipient.get("deliveries", {}):
+        raise GoalError("notice_delivery_unconfirmed")
     if op == "note.read" and recipient["status"] == "delivered":
         recipient.update(common, status="read", read_at=now())
     elif op == "note.respond" and recipient["status"] == "read":
+        if note.get("notice") and "disposition" not in req:
+            raise GoalError("notice_disposition_required")
         recipient.update(common, status="resolved", body=req["body"], evidence_ref=req["evidence_ref"])
+        if "disposition" in req:
+            recipient.update(disposition=req["disposition"], resolved_at=now())
     else:
         raise GoalError("invalid_note_transition")
     return {}
@@ -314,6 +375,9 @@ def resume(state, page, project_attempts, pending_changes):
         if attempt.get("status") == "assigned":
             reason = attempt["status"]
             since = attempt["assigned_at"]
+            if state.get("single_repo") and attempt["launch_status"] == "completed" and attempt["scope"]:
+                item = state.get("review_units", {}).get(attempt["attempt_id"], {})
+                reason = "local_review:" + item.get("status", "pending")
         if not reason and not within(task["scope"], state["scope"]):
             reason = "outside_goal_scope"
         if not reason:
@@ -341,7 +405,10 @@ def resume(state, page, project_attempts, pending_changes):
             else:
                 row["next_action"] = "check.reserve"
             checks.append(row)
+    local = {} if not state.get("single_repo") else dict(
+        local_reviews=list(state.get("review_units", {}).values()),
+        additional_leads=list(state.get("additional_leads", {}).values()))
     return dict(page, goal_id=state["goal_id"], cursor=state["cursor"], lead=state["lead"],
                 lead_generation=state[LEAD], ready_tasks=ready, waiting_tasks=waiting,
                 pending_decisions=pending, unconfirmed_attempts=unconfirmed, pending_checks=checks,
-                pending_changes=pending_changes)
+                pending_changes=pending_changes, **local)

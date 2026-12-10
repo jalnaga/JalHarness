@@ -16,6 +16,7 @@ from uuid import uuid4
 REGISTRY = ".jal-harness/projects.json"
 MANIFEST = ".jal-harness/project.json"
 MARKER = ".jal-harness/central.json"
+RELATIONS = ".jal-harness/project-relations.json"
 
 
 class LeadRefused(ValueError):
@@ -92,14 +93,19 @@ def arguments(sub):
             cmd.add_argument("--host", required=name == "lead", choices=("codex", "claude"))
         if name in ("projects", "join"):
             cmd.add_argument("--json", action="store_true")
+        if name == "projects":
+            cmd.add_argument("--local-only", action="store_true", help="로컬 등록·캐시만 조회")
         if name == "lead":
             cmd.add_argument("--permission-profile", type=Path,
                              help="사전 배정한 합성 작업의 승인된 영속 세션 권한 선언")
             cmd.add_argument("--request-file", type=Path)
             cmd.add_argument("--scope", action="append")
+            cmd.add_argument("--lead-id", help="조합 계획에서 승인한 프로젝트 리드 ID (--request-file 필요)")
             cmd.add_argument("--checkout", type=Path)
             cmd.add_argument("--publish-product", action="store_true",
                              help="승인된 개발 계획을 적용할 때 제품 초안 PR 게시 (--request-file 필요)")
+            cmd.add_argument("--workflow", choices=("single-repo",),
+                             help="공통 작업 브랜치에서 리드 검토와 프로젝트 검증 수행 (--request-file 필요)")
         if name == "join":
             cmd.add_argument("--start", action="store_true", help="리드 대화를 준비하거나 승인된 개발 실행을 재개")
         if name in ("lead", "project-register"):
@@ -202,8 +208,8 @@ def save_location(db, central, path, remote):
     db.execute("CREATE TABLE IF NOT EXISTS preferences(key PRIMARY KEY,value)")
     db.execute("""INSERT INTO centrals VALUES(?,?,?,NULL,NULL,1) ON CONFLICT(id) DO UPDATE SET
                path=excluded.path, remote=excluded.remote,
-               entries=CASE WHEN remote IS excluded.remote THEN entries END,
-               checked=CASE WHEN remote IS excluded.remote THEN checked END""", (central, str(path), remote))
+               entries=CASE WHEN remote IS excluded.remote AND path IS excluded.path THEN entries END,
+               checked=CASE WHEN remote IS excluded.remote AND path IS excluded.path THEN checked END""", (central, str(path), remote))
     db.execute("INSERT OR IGNORE INTO preferences VALUES('central',?)", (central,))
 
 
@@ -223,10 +229,12 @@ def registry_entries(data):
 
 
 def observe(db, central, path, remote):
+    sha, relations = None, None
     if remote:
         sha = default_sha(path, remote)
         data = sha and git(path, "show", f"{sha}:{REGISTRY}")
         marker = sha and git(path, "show", f"{sha}:{MARKER}")
+        relations = sha and git(path, "show", f"{sha}:{RELATIONS}") if data else None
         if sha and not data:
             # 지정된 사용자 checkout의 ref, 인덱스와 객체 저장소를 조회 중 바꾸지 않는다.
             with tempfile.TemporaryDirectory() as scratch:
@@ -234,6 +242,7 @@ def observe(db, central, path, remote):
                         git(scratch, "fetch", "--depth=1", "--no-tags", "--", remote, sha) is not None):
                     data = git(scratch, "show", f"{sha}:{REGISTRY}")
                     marker = git(scratch, "show", f"{sha}:{MARKER}")
+                    relations = git(scratch, "show", f"{sha}:{RELATIONS}")
         try:
             observed_id = json.loads(marker)["id"]
         except (KeyError, TypeError, ValueError):
@@ -243,26 +252,34 @@ def observe(db, central, path, remote):
         entries = None
         if (path / MARKER).is_file() and read(path / MARKER)["id"] == central:
             for branch in ("main", "master"):
-                data = git(path, "show", f"refs/heads/{branch}:{REGISTRY}")
+                sha = git(path, "rev-parse", "--verify", f"refs/heads/{branch}")
+                data = sha and git(path, "show", f"{sha}:{REGISTRY}")
                 if data:
                     entries = registry_entries(data)
+                    relations = git(path, "show", f"{sha}:{RELATIONS}")
                     break
     checked = datetime.now(timezone.utc).isoformat() if entries is not None else None
     if db:
         db.execute("UPDATE centrals SET entries=coalesce(?,entries),checked=coalesce(?,checked),stale=? WHERE id=?",
                    (json.dumps(entries) if entries is not None else None, checked, int(entries is None), central))
+        if entries is not None:
+            db.execute("""CREATE TABLE IF NOT EXISTS catalog_source
+                          (central TEXT PRIMARY KEY, sha TEXT NOT NULL, relations TEXT)""")
+            db.execute("INSERT OR REPLACE INTO catalog_source VALUES (?,?,?)", (central, sha, relations or None))
     return entries, checked
 
 
-def catalog(resolver, requested, refresh):
-    root_name = git(Path.cwd(), "rev-parse", "--show-toplevel")
-    current = Path(root_name) if root_name else Path.cwd()
+def catalog(resolver, requested, refresh, *, checkout=None, include_policies=True):
+    start = Path(checkout) if checkout is not None else Path.cwd()
+    root_name = git(start, "rev-parse", "--show-toplevel")
+    current = Path(root_name) if root_name else start
     cid, pid, remote = identity(current)
     locations = {}
     locals_ = {}
     if cid:
-        base = resolver.git_common_dir(current).parent
-        pointer = resolver.git_common_dir(current) / "jal-harness-central"
+        common = resolver.git_common_dir(current)
+        base = common.parent
+        pointer = common / "jal-harness-central"
         if pointer.is_file():
             locations[cid] = (Path(pointer.read_text(encoding="utf8").strip()), remote)
         else:
@@ -316,23 +333,43 @@ def catalog(resolver, requested, refresh):
     previous = saved.get(selected)
     if previous and (Path(previous["path"]) != path or (previous["remote"] or "") != (remote or "")):
         previous = None
+    def source(db):
+        if db and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_source'").fetchone():
+            row = db.execute("""SELECT source.sha, source.relations FROM catalog_source source JOIN centrals
+                              ON source.central=centrals.id WHERE source.central=? AND centrals.entries IS NOT NULL""",
+                             (selected,)).fetchone()
+            if row:
+                return tuple(row)
+        return None, None
+
     entries = checked = None
+    sha, relationship_data = None, None
     if refresh:
         with database(home_db(resolver), write=True) as db:
             save_location(db, selected, path, remote)
             if cid == selected:
                 db.execute("INSERT OR REPLACE INTO checkout VALUES(?,?,?)", (cid, pid, str(locals_[cid, pid])))
             entries, checked = observe(db, selected, path, remote)
+            if entries is not None or previous:
+                sha, relationship_data = source(db)
+    elif previous:
+        with database(home_db(resolver)) as db:
+            sha, relationship_data = source(db)
     stale = checked is None
     if entries is None:
         if previous and previous["entries"]:
             entries = json.loads(previous["entries"])
             checked = previous["checked"]
         else:
-            data = git(path, "show", "origin/HEAD:" + REGISTRY) if remote else None
+            sha = git(path, "rev-parse", "--verify", "origin/HEAD") if remote else None
+            data = sha and git(path, "show", sha + ":" + REGISTRY)
             entries = registry_entries(data) or {}
+            if entries:
+                relationship_data = git(path, "show", f"{sha}:{RELATIONS}")
     if not remote and (path / REGISTRY).is_file():
         for key, entry in read(path / REGISTRY)["projects"].items():
+            if (selected, key) in locals_:
+                continue
             candidate = (path / entry["path"]).resolve()
             if identity(candidate)[:2] != (selected, key):
                 continue
@@ -352,11 +389,19 @@ def catalog(resolver, requested, refresh):
         local = locals_.get((selected, key))
         if local and identity(local)[:2] != (selected, key):
             local = None
-        rows.append(dict(id=key, aliases=entry.get("aliases", []), name=entry.get("name", key),
+        rows.append(dict(id=key, aliases=entry.get("aliases", []), name=entry.get("name", key), domains=entry.get("domains", []),
                          remote=entry.get("remote"), team_registered=key in entries,
                          local_path=str(local) if local else None,
-                         note_policy=note_policy(resolver, local, selected, key) if local else "defer"))
-    return path, remote, dict(central_id=selected, last_checked_at=checked, stale=stale, projects=rows)
+                         note_policy=note_policy(resolver, local, selected, key) if local and include_policies else "defer"))
+    try:
+        relationships = json.loads(relationship_data) if relationship_data else []
+        if not isinstance(relationships, list):
+            raise ValueError("invalid_project_relationships")
+        relationship_error = None
+    except ValueError:
+        relationships, relationship_error = [], "invalid_project_relationships"
+    return path, remote, dict(central_id=selected, last_checked_at=checked, stale=stale, projects=rows,
+                              central_sha=sha, relationships=relationships, relationship_error=relationship_error)
 
 
 def register(args, api, cache, project, row, central, central_remote):
@@ -434,9 +479,11 @@ def run(args, api):
     development = args.command == "lead" and args.request_file is not None
     if args.command == "lead" and args.permission_profile and args.publish_product:
         raise ValueError("합성 작업 권한 프로필은 실제 제품 PR 게시에 사용할 수 없습니다.")
-    if args.command == "lead" and (args.scope or args.checkout or args.publish_product) and not development:
+    if args.command == "lead" and (args.scope or args.checkout or args.publish_product or args.lead_id
+                                  or args.workflow) and not development:
         raise ValueError("--request-file이 필요합니다.")
-    cache, central_remote, data = catalog(resolver, args.central, args.command == "projects" or development)
+    refresh = development or (args.command == "projects" and not args.local_only)
+    cache, central_remote, data = catalog(resolver, args.central, refresh)
     if args.command == "projects":
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0

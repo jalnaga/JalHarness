@@ -45,15 +45,15 @@ def check_checkout(root, key, remote, branch, sha):
         raise ValueError("checkout의 경로·식별자·원격·기본 브랜치·작업 상태를 확인하세요.")
 
 
-def claim(root, key, host, request, options, source, coordinator, profile=None):
+def claim(root, key, host, request, options, source, coordinator, profile=None, *, lead_id=None):
     path = store.database_path(root, create=True)
     with store.transaction(path, True) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS discovery_requests(central,project,task,payload,
                    PRIMARY KEY(central,project,task))""")
-        actor, assigned_host, session = reserve_lead(db, key, coordinator, host, profile)
+        actor, assigned_host, session = reserve_lead(db, key, lead_id or coordinator, host, profile)
         payload = dict(goal_id=key[2], actor=actor, request=request, delivery=options, source=source)
         saved = db.execute("SELECT payload FROM discovery_requests WHERE central=? AND project=? AND task=?", key).fetchone()
-        if assigned_host != host or (session and not saved):
+        if assigned_host != host or (lead_id and actor != lead_id) or (session and not saved):
             raise ValueError("기존 리드의 요청 또는 배정과 충돌합니다.")
         if saved:
             previous = json.loads(saved[0])
@@ -99,6 +99,7 @@ def start(args, api, cache, catalog, row):
     from task_workflow import Tasks
     resolver = api["RESOLVER"]
     central, pid = catalog["central_id"], row["id"]
+    lead_id = getattr(args, "lead_id", None)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.task) or not args.scope:
         raise ValueError("작업 ID와 하나 이상의 편집 범위가 필요합니다.")
     for scope in args.scope:
@@ -139,10 +140,16 @@ def start(args, api, cache, catalog, row):
     branch, sha = check_remote(remote, central, pid)
     source = dict(remote=remote, branch=branch, sha=sha)
     options = dict(repository=repository, scope=sorted(set(args.scope)), publish_product=args.publish_product)
+    if getattr(args, "workflow", None):
+        options["workflow"] = args.workflow
     key = (central, pid, args.task)
     details = dict(central_id=central, project_id=pid, checkout=str(root), **source,
                    task=args.task, request=request, host=args.host, delivery=options,
                    note_policy=row["note_policy"], clone=not root.exists())
+    if lead_id:
+        from goal_runtime.plan import text
+        text(lead_id)
+        details["lead_id"] = lead_id
     if profile is not None:
         details["permission_profile"] = profile
     if root.exists():
@@ -166,9 +173,12 @@ def start(args, api, cache, catalog, row):
             raise ValueError("기존 중앙 연결과 충돌합니다.")
         tasks = Tasks(SimpleNamespace(target=root, command="task-status"), SimpleNamespace(**api))
         assigned = next((t for t in tasks.read()["tasks"] if t["task_id"] == args.task), {})
+        if lead_id and assigned and assigned["coordinator"] != lead_id:
+            raise ValueError("승인된 조합 리드와 기존 작업 배정이 다릅니다.")
         native_permissions.check_scope(profile, checkout=root, worktree=assigned.get("worktree", root),
                                        task=args.task, host=args.host)
-        path, payload = claim(root, key, args.host, request, options, source, assigned.get("coordinator"), profile)
+        path, payload = claim(root, key, args.host, request, options, source, assigned.get("coordinator"), profile,
+                              lead_id=lead_id)
         if not pointer.exists():
             api["atomic_write"](pointer, (str(cache) + "\n").encode())
         with database(home_db(resolver), True) as db:

@@ -202,7 +202,7 @@ python scripts/project-workflow.py knowledge-check <central>   # 전체 감사(�
 
 ## 0.6.0 지식 정리와 자료 수명
 
-프로젝트의 “아카이빙 해”는 workflow.md의 제품 검증·기본 통합·재검증·origin push 확인과 지속 정책 범위 출처 게시·중앙 후보 PR을 묶는다. 프로젝트 원격의 고정 `refs/heads/jal-harness/submissions`는 후보별 당시 source_commit을 reachable로 누적 보존한다. 같은 경로의 새 바이트는 새 출처 커밋에 기록하며 옛 후보·근거 blob은 유지한다. 구형 후보별 출처도 공동 이력의 부모로 연결한 뒤에만 구형 ref를 정리할 수 있다. 중앙 submission/promotion PR ref는 별개다. 제품 기본 브랜치에 후보·정책·기록을 섞지 않는다.
+신규 작업의 최종 확인은 workflow.md에 따라 후보와 근거의 경로·해시를 표시하고 필요한 공유 선택을 받는다. 프로젝트 원격의 고정 `refs/heads/jal-harness/submissions`는 후보별 당시 source_commit을 reachable로 누적 보존한다. 같은 경로의 새 바이트는 새 출처 커밋에 기록하며 옛 후보·근거 blob은 유지한다. 구형 후보별 출처도 공동 이력의 부모로 연결한 뒤에만 구형 ref를 정리할 수 있다. 중앙 submission/promotion PR ref는 별개다. 제품 기본 브랜치에 후보·정책·기록을 섞지 않는다.
 
 중앙의 명시적 “지식 정리 해”는 승인된 대상·후보·head·의미 범위의 검토·접수·승격 PR 게시·knowledge-check·merge·merge 결과 검증·검토 이력 연결과 임시 ref 정리까지 묶어 승인한다. 각 단계에서 반복 승인받지 않는다. 사람의 실제 의미·민감 정보 검토를 무결성 검사로 대신하거나 AI가 승인자를 만들지 않는다. 새 후보나 주장·대상 범위가 바뀌면 다시 승인받는다. 민감 원문은 접수 merge 전에 제외·보류하고 안전한 이유·remaining만 기본 검토 이력에 기록한다.
 

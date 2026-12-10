@@ -1,17 +1,18 @@
-"""프로젝트 공개 CLI에서 읽은 하위 작업의 배정과 결과를 조합에 연결한다."""
+"""하위 프로젝트의 배정과 결과를 조합에 연결한다."""
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 
 from . import changes, store
 from .plan import GoalError
-from .portfolio_discovery import WORKFLOW
+from .portfolio_discovery import WORKFLOW, workflow_api
 
 
-def command(argv, payload=None, *, timeout=90, environment=None):
+def command(argv, payload=None, *, timeout=90, environment=None, result_type=dict):
     p = subprocess.run(argv, input=json.dumps(payload).encode() if payload is not None else None,
                        capture_output=True, timeout=timeout,
                        env={**(os.environ if environment is None else environment), "PYTHONIOENCODING": "utf8"})
@@ -19,9 +20,9 @@ def command(argv, payload=None, *, timeout=90, environment=None):
         result = json.loads(p.stdout)
     except ValueError:
         raise GoalError("workflow_unavailable") from None
-    if not isinstance(result, dict):
+    if not isinstance(result, result_type):
         raise GoalError("invalid_workflow_result")
-    if p.returncode and not result.get("error"):
+    if p.returncode and (not isinstance(result, dict) or not result.get("error")):
         raise GoalError("workflow_failed")
     return result
 
@@ -32,15 +33,29 @@ def delivery(checkout, operation, request):
 
 
 def status(checkout, goal):
-    row = delivery(checkout, "status", {"goal_id": goal})
-    if "product_pr" not in row and row.get("number"):
-        row["product_pr"] = {k: row.get(k) for k in ("number", "url", "status", "merge_sha")}
-    return row
+    from . import delivery as product
+    row = product.status(checkout, goal)
+    return product.projection(row) if row else {"error": "delivery_not_found"}
+
+
+def task_state(checkout, common=None):
+    from task_workflow import Tasks
+    if common is not None and not store.present(common / "jal-harness-task-ownership.json"):
+        return dict(tasks=[], base_checkout=str(checkout))
+    api = workflow_api()
+    try:
+        return Tasks(SimpleNamespace(target=checkout, command="task-status"), api).read()
+    except api.WorkflowError as exc:
+        raise GoalError("task_ownership_unavailable") from exc
 
 
 def task_rows(checkout):
-    data = command([sys.executable, "-B", str(WORKFLOW), "task-status", str(checkout), "--json"])
-    return data["tasks"]
+    return task_state(checkout)["tasks"]
+
+
+def dashboard_status(checkout):
+    return command([sys.executable, "-B", str(WORKFLOW.with_name("goal-dashboard.py")),
+                    "--project", f"current={checkout}", "--status"], result_type=list)
 
 
 def worktree(member, base, row=None):
@@ -97,18 +112,43 @@ def handoff(member, base, *, publish=False, observation_root=None):
     pr = row.get("product_pr") or {}
     if not isinstance(pr, dict):
         raise GoalError("invalid_product_pr")
-    if (row.get("publish_product") is not True or row.get("lead") != member["lead"]
+    local_product = member.get("local_product") is True
+    publish_product = not local_product
+    if (row.get("publish_product") is not publish_product or row.get("lead") != member["lead"]
             or row.get("repository") != change["repository"]
             or pr.get("number", row.get("number")) != change["pr_id"]
             or row.get("head_sha") != change["head_sha"] or row.get("base_sha") != change["base_sha"]
             or "refs/heads/" + row["target_branch"] != change["target_ref"]
+            or ("scope" in member and sorted(member["scope"]) != sorted(row["scope"]))
             or "refs/heads/" + row["feature_branch"] != member["head_ref"]):
         raise GoalError("delivery_approval_mismatch")
-    task = next((t for t in task_rows(root) if t["task_id"] == member["goal_id"]), None)
+    data = task_state(root)
+    task = next((t for t in data["tasks"] if t["task_id"] == member["goal_id"]), None)
     if task and (task["coordinator"] != row["lead"] or task["branch"] != row["feature_branch"]
                  or not task.get("product_delivery")):
         raise GoalError("delivery_assignment_mismatch")
     archive = task.get("archive", {}) if task else {}
+    if local_product:
+        if not task:
+            archive = data.get("archive_receipts", {}).get(member["goal_id"], {})
+        merged = archive.get("integrated")
+        if merged and (archive.get("source") != member["head_sha"] or
+                       changes.tip(root, change["target_ref"]) != merged):
+            raise GoalError("delivery_merge_receipt_mismatch")
+        evidence = archive.get("verification", {})
+        verified = bool(merged and archive.get("verified_head") == merged and evidence.get("exit_code") == 0)
+        archive_status = archive.get("state", "archived" if not task and verified else None)
+        if verified and (not publish or not task):
+            verifier = archive.get("verified_by") or row.get("verified_by")
+            return dict(status="merged", merge_sha=merged, verified_by=verifier,
+                        verification=evidence, archive_status=archive_status, reason=archive.get("last_error"))
+        stage = ("publish" if verified else "verify" if merged else
+                 "integrate" if archive_status == "accepted" else "accept")
+        session = (task or {}).get("workers", {}).get(stage)
+        return dict(status="waiting_session" if session else "blocked", stage=stage, session=session,
+                    merge_sha=merged, verify_command=archive.get("verify_command"), project_id=member["project_id"],
+                    goal_id=member["goal_id"], head_sha=change["head_sha"], base_sha=change["base_sha"],
+                    pr_id=None, reason=archive.get("last_error") or "archive_stage_required")
     merged = row.get("merge_sha") or pr.get("merge_sha")
     archived = archive.get("source") == change["head_sha"] and archive.get("integrated") == merged
     released = not task and row.get("accepted_sha") == change["head_sha"]

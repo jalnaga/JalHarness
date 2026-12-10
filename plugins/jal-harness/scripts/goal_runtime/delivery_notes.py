@@ -590,6 +590,22 @@ def status_record(service, note):
     return result
 
 
+def archive_controls_publication(product):
+    from . import final_approval, ownership
+
+    common = store.common_directory(product["checkout"])
+    registry = common / ownership.REGISTRY
+    if not registry.is_file():
+        return False
+    data = json.loads(registry.read_bytes())
+    if ownership.migrated(data):
+        data = ownership.compat_read(common, data)
+    task = next((entry for entry in data["tasks"] if entry["task_id"] == product["task"]), None)
+    if task:
+        return final_approval.required(task)
+    return bool(data.get("archive_receipts", {}).get(product["task"], {}).get("final_approval"))
+
+
 def execute(product, operation, req):
     base = Path(product["checkout"])
     note = product.get("note")
@@ -638,6 +654,10 @@ def execute(product, operation, req):
     if not note or (product.get("note_decision") == "none" and operation != "delivery.review_refresh"):
         return {"status": "no_knowledge"}
     reviewing = operation == "delivery.review_refresh" or bool(note.get("submission_commit"))
+    if not reviewing and archive_controls_publication(product):
+        note.update(status="deferred", publication_scope="archive_candidate_required")
+        record(product, note)
+        return note
     api = workflow()
     try:
         from project_discovery import note_policy

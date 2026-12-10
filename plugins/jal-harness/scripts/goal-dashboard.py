@@ -3,11 +3,13 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 import subprocess
 import sys
 from threading import Thread
+from types import SimpleNamespace
 import webbrowser
 from urllib.parse import parse_qs, urlsplit
 
@@ -42,34 +44,34 @@ def error_response(exc):
 
 def dashboard_sources(server):
     if hasattr(server, "checkouts"):
-        return dict(server.checkouts), server.central
+        checkouts = dict(server.checkouts)
+        central = server.central
+        if central is None and len(checkouts) == 1:
+            central = connected_central(next(iter(checkouts.values())))
+        return checkouts, central
     # goal.run은 기존 goal 별칭과 공통 Git 디렉터리만 전달합니다.
     common = server.projects.get("goal")
     if common is None or common.name != ".git":
         return {}, None
-    checkout = common.parent
+    return {"goal": common.parent}, connected_central(common.parent)
+
+
+def connected_central(checkout):
+    common = store.common_directory(checkout)
+    base = common.parent if common.name == ".git" else Path(checkout)
     try:
-        manifest = json.loads((checkout / ".jal-harness/project.json").read_bytes())
+        manifest = json.loads((base / ".jal-harness/project.json").read_bytes())
     except (ValueError, OSError):
         manifest = {}
-    central = manifest.get("central_id") if manifest.get("knowledge_mode", "central") == "central" else None
-    return {"goal": checkout}, central
+    return manifest.get("central_id") if manifest.get("knowledge_mode", "central") == "central" else None
 
 
-def public_reason(value):
-    if isinstance(value, str):
-        code = value.split(":", 1)[0].removeprefix("[ERROR] ")
-        if re.fullmatch(r"[a-z][a-z0-9_]{0,60}", code):
-            return code
-        return "details_available_in_workflow"
-
-
-def public_portfolio(item, proof, projects):
+def public_portfolio(item, proof, projects, products):
     observations = {key: {k: value.get(k) for k in ("head_sha", "base_sha", "version")}
                     for key, value in proof.get("observations", {}).items()}
     fields = ("status", "actor", "started_at", "finished_at", "exit_code", "project_id")
     verification = {k: proof[k] for k in fields if k in proof}
-    verification.update(reason=public_reason(proof.get("reason")), observations=observations)
+    verification.update(reason=portfolio.reason_code(proof.get("reason")), observations=observations)
     members = []
     for member in item["members"]:
         change = member["change"]
@@ -90,8 +92,18 @@ def public_portfolio(item, proof, projects):
                          status=pr.get("status"), accepted_sha=record.get("accepted_sha"),
                          note_decision=record.get("note_decision"), pr_url=dashboard.public_pr_url(pr.get("url")),
                          verified_sha=record.get("verified_sha"), cleanup=record.get("cleanup"))
+        product = products[member["project_id"]]
+        next_stage = product.get("next_stage") or "confirm_project_state"
+        reason = portfolio.reason_code(product.get("reason"))
+        waiting = [first for first, second in item["dependencies"]
+                   if second == member["project_id"] and not products[first]["merge_sha"]]
         members.append({k: member.get(k) for k in ("project_id", "goal_id", "task_id", "lead", "head_ref",
                         "head_sha", "version")} | dict(authority=authority,
+                        next=dict(action=next_stage, owner=product.get("session") or member["lead"], reason=reason,
+                                  waiting_for=waiting),
+                        evidence=dict(goal_id=member["goal_id"], source=product.get("evidence"),
+                                      verified_sha=(product.get("verification") or {}).get("sha"),
+                                      verified=product["verified"], verified_by=product.get("verified_by")),
                         change={k: change.get(k) for k in ("repository", "pr_id", "target_ref", "base_sha")}))
     notes = []
     for row in item["combination_notes"]:
@@ -109,12 +121,93 @@ def public_portfolio(item, proof, projects):
                     validation=row.get("validation") or (owner.get("validation") if submitted else None),
                     confirmed_at=owner.get("confirmed_at") if submitted else None)
         notes.append(body)
-    merges = {key: {k: value.get(k) for k in ("status", "merge_sha", "stage", "session", "archive_status")}
-              | {"reason": public_reason(value.get("reason"))} for key, value in item["merges"].items()}
-    return ({k: item[k] for k in ("feature_id", "dependencies", "merge_status", "releases")}
-            | dict(contract=dashboard.public_note_text(item["contract"], item["_restricted"]),
+    merges = {}
+    for key, live in products.items():
+        saved = item["merges"].get(key, {})
+        merges[key] = dict(status=("merged" if live["merge_sha"] else saved.get("status", "pending")),
+                           merge_sha=live["merge_sha"], stage=live.get("next_stage") or saved.get("stage"),
+                           session=live.get("session") or saved.get("session"),
+                           archive_status=live.get("archive_status") or saved.get("archive_status"),
+                           reason=portfolio.reason_code(live.get("reason") or saved.get("reason")))
+    return ({k: item[k] for k in ("feature_id", "dependencies", "releases")}
+            | dict(merge_status=portfolio.observed_merge_status(item, products), owner=item["actor"], owner_project_id=item["owner_project_id"],
+                   owner_goal_id=item["owner_goal_id"], storage_project_id=item.get("storage_project_id", item["owner_project_id"]),
+                   revision=item.get("revision"), contract=dashboard.public_note_text(item["contract"], item["_restricted"]),
                    criteria=[dashboard.public_note_text(text, item["_restricted"]) for text in item["criteria"]],
-                   verification=verification, merges=merges, members=members, combination_notes=notes))
+                   verification=verification, merges=merges, members=members, combination_notes=notes,
+                   observation_scope="local"))
+
+
+def catalog_projects(server):
+    projects = dict(server.projects)
+    checkouts, central = dashboard_sources(server)
+    registry, unavailable = {}, {}
+    if central:
+        try:
+            start = next(iter(checkouts.values()), None)
+            for entry in portfolio_discovery.projects(central, local_only=True, checkout=start):
+                alias = entry["id"]
+                registry[alias] = {key: entry.get(key) for key in
+                                   ("name", "team_registered", "last_checked_at", "stale")}
+                try:
+                    checkout = portfolio_discovery.checkout(central, entry)
+                    common = store.common_directory(checkout)
+                    if alias in projects and projects[alias] != common:
+                        raise GoalError("project_alias_conflict")
+                    current = next((name for name, path in projects.items() if path == common), None)
+                    checkouts[alias] = checkout
+                    if current and current != alias:
+                        registry[current] = dict(registry.pop(alias), registry_id=alias)
+                    elif alias not in projects:
+                        projects[alias] = common
+                except (ValueError, KeyError, OSError) as exc:
+                    if alias in projects:
+                        registry.pop(alias, None)
+                    else:
+                        unavailable[alias] = error_response(exc)[1]
+        except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.TimeoutExpired):
+            unavailable[central] = "registry_unavailable"
+    server.catalog_projects = projects
+    entries = [dict(registry.get(alias, {}), project=alias, goals=[], error=error)
+               for alias, error in unavailable.items()]
+    restrictions = {}
+    has_portfolio_records = False
+    for alias, path in projects.items():
+        try:
+            listing = read_project(path, dashboard.catalog)
+        except (ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired, OSError) as exc:
+            listing = dict(goals=[], work=[], portfolios=[], error=error_response(exc)[1])
+        if alias in checkouts:
+            try:
+                data = portfolio_delivery.task_state(checkouts[alias], common=path)
+                dashboard.registered_work(data["base_checkout"], listing, data["tasks"])
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+                listing["archive_error"] = error_response(exc)[1]
+        key = registry.get(alias, {}).get("registry_id", alias)
+        restrictions[key] = listing.pop("restrictions", {})
+        has_portfolio_records |= listing.pop("portfolio_records_present", False)
+        entries.append(dict(registry.get(alias, {}), project=alias, **listing,
+                            name=registry.get(alias, {}).get("name") or (store.repository_name(path) if path else alias)))
+    work = {(p.get("registry_id", p["project"]), w["goal_id"]): w
+            for p in entries for w in p.get("work", [])}
+    if central and has_portfolio_records:
+        # 이전과 조회가 겹쳐도 한 번 결정된 활성 소유 DB에서 조합을 읽습니다.
+        panels = {p.get("registry_id", p["project"]): p for p in entries}
+        for project in entries:
+            project["portfolios"] = []
+        rows = [dict(id=key, local_path=str(checkouts[key])) for key in panels if key in checkouts]
+        try:
+            paths, features, _ = portfolio.index(central, rows)
+            for _, item in features.values():
+                owner = item["owner_project_id"]
+                panel = panels[item.get("storage_project_id", owner)]
+                item["_restricted"] = restrictions.get(owner, {}).get(item["owner_goal_id"], set())
+                proof = portfolio.freshness(item, paths, local_only=True)
+                panel["portfolios"].append(public_portfolio(item, proof, work, portfolio.product_progress(item, paths)))
+        except (KeyError, ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+            for panel in panels.values():
+                panel["portfolio_error"] = error_response(exc)[1]
+    return entries
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -143,75 +236,10 @@ class Handler(BaseHTTPRequestHandler):
         if route.path in assets:
             name, media = assets[route.path]
             return self.respond(200, (dashboard.ASSETS / name).read_bytes(), media)
-        projects = dict(self.server.projects)
-        registry = {}
-        unavailable = {}
-        checkouts, central = dashboard_sources(self.server)
-        if central and route.path == "/api/view":
-            projects.update(getattr(self.server, "catalog_projects", {}))
-        elif central and route.path == "/api/projects":
-            try:
-                for entry in portfolio_discovery.projects(central):
-                    alias = entry["id"]
-                    if alias in projects:
-                        continue
-                    registry[alias] = {key: entry.get(key) for key in
-                                       ("name", "team_registered", "last_checked_at", "stale")}
-                    try:
-                        checkout = portfolio_discovery.checkout(central, entry)
-                        common = store.common_directory(checkout)
-                        current = next((name for name, path in projects.items() if path == common), None)
-                        if current and current != alias:
-                            checkouts[alias] = checkout
-                            registry[current] = dict(registry.pop(alias), registry_id=alias)
-                            continue
-                        projects[alias] = common
-                        checkouts[alias] = checkout
-                    except (ValueError, KeyError, GoalError, OSError) as exc:
-                        unavailable[alias] = error_response(exc)[1]
-            except (ValueError, KeyError, OSError, subprocess.TimeoutExpired):
-                for alias, old in getattr(self.server, "registry_rows", {}).items():
-                    registry[alias] = dict(old, stale=True)
-                    unavailable[alias] = "registry_unavailable"
-                if not registry:
-                    unavailable[central] = "registry_unavailable"
-            else:
-                self.server.registry_rows = registry
         if route.path == "/api/projects":
-            self.server.catalog_projects = projects
-            entries = [dict(registry.get(alias, {}), project=alias, goals=[], error=error)
-                       for alias, error in unavailable.items()]
-            for alias, path in projects.items():
-                try:
-                    listing = read_project(path, lambda db: dashboard.catalog(db, central))
-                    if alias in checkouts:
-                        try:
-                            tasks = portfolio_delivery.task_rows(checkouts[alias])
-                        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
-                            tasks = []
-                            listing["archive_error"] = error_response(exc)[1]
-                        by_task = {task["task_id"]: task for task in tasks}
-                        for item in listing["work"]:
-                            task = by_task.get(item["goal_id"], {})
-                            item["branch"] = task.get("branch")
-                            if task:
-                                item["archive_coordinator"] = task["coordinator"]
-                            item["archive"] = {k: task.get("archive", {}).get(k) for k in
-                                               ("state", "verified_head", "integrated")}
-                            item["archive"]["last_error"] = public_reason(task.get("archive", {}).get("last_error"))
-                        listing["archives"] = [dict(task_id=t["task_id"], archive={
-                            k: t["archive"][k] for k in ("state", "source", "integrated", "verified_head")
-                            if k in t["archive"]}) for t in tasks if t.get("archive")]
-                    entries.append(dict(registry.get(alias, {}), project=alias, **listing,
-                                        name=registry.get(alias, {}).get("name") or (store.repository_name(path) if path else alias)))
-                except (ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired, OSError) as exc:
-                    entries.append(dict(registry.get(alias, {}), project=alias, goals=[], error=error_response(exc)[1]))
-            work = {(p.get("registry_id", p["project"]), w["goal_id"]): w
-                    for p in entries for w in p.get("work", [])}
-            for project in entries:
-                project["portfolios"] = [public_portfolio(item, portfolio.freshness(item, checkouts), work)
-                                         for item in project.get("portfolios", [])]
-            return self.respond(200, entries)
+            return self.respond(200, catalog_projects(self.server))
+        projects = dict(self.server.projects)
+        projects.update(getattr(self.server, "catalog_projects", {}))
         if route.path != "/api/view":
             return self.respond(404, {"error": "not_found"})
         args = parse_qs(route.query, keep_blank_values=True)
@@ -252,6 +280,8 @@ def main():
     parser.add_argument("--demo", action="store_true", help="FBX 예시 목표 등록")
     parser.add_argument("--project", action="append", default=[], metavar="별칭=경로")
     parser.add_argument("--open", action="store_true", help="기본 브라우저에서 열기")
+    parser.add_argument("--status", action="store_true", help="현재 프로젝트와 연결된 작업의 상태를 JSON으로 조회")
+    parser.add_argument("--task", help="조회할 기존 작업 ID")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     projects = {"demo": None} if args.demo else {}
@@ -262,15 +292,30 @@ def main():
             parser.error("중복되지 않은 별칭=경로를 지정하세요. demo는 예시 전용입니다.")
         try:
             projects[alias] = store.common_directory(path)
-            checkouts[alias] = path
+            checkouts[alias] = Path(path).resolve()
         except GoalError:
             parser.error("등록할 Git 프로젝트를 확인하세요.")
     if not projects and not args.central:
         parser.error("--demo 또는 --project 별칭=경로를 지정하세요.")
+    central = portfolio_discovery.central_id(args.central) if args.central else None
+    if args.status:
+        rows = catalog_projects(SimpleNamespace(projects=projects, checkouts=checkouts, central=central))
+        if args.task:
+            for row in rows:
+                for key, field in (("work", "goal_id"), ("archives", "task_id"), ("portfolios", "feature_id")):
+                    row[key] = [item for item in row.get(key, []) if
+                                args.task in (item.get(field), item.get("owner_goal_id"),
+                                              *(member[identifier] for member in item.get("members", [])
+                                                for identifier in ("goal_id", "task_id")))]
+                row["goals"] = [goal for goal in row["goals"] if goal == args.task]
+        print(json.dumps(rows, ensure_ascii=True))
+        return
+    if args.task:
+        parser.error("--task에는 --status가 필요합니다.")
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
         server.projects = projects
         server.checkouts = checkouts
-        server.central = portfolio_discovery.central_id(args.central) if args.central else None
+        server.central = central
         url = f"http://127.0.0.1:{server.server_port}/"
         print(url, flush=True)
         if args.open:

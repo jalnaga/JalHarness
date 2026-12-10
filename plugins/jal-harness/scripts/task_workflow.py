@@ -99,6 +99,10 @@ class Tasks:
     def fail(self, message):
         raise self.api.WorkflowError(message)
 
+    @cached_property
+    def approval(self):
+        return importlib.import_module('.final_approval', load_ownership().__package__)
+
     def git(self, root, *args, check=True, binary=False):
         result = subprocess.run(['git', '-C', str(root), *self.api.LONGPATHS, *map(str, args)],
                                 capture_output=True, text=not binary, check=False,
@@ -221,7 +225,7 @@ class Tasks:
         with tempfile.TemporaryDirectory(prefix='jh-task-') as temporary:
             guidance, files = self.guidance(Path(temporary))
         task = dict(task_id=identifier, coordinator=self.args.coordinator, worktree=str(work), branch=branch,
-                    scopes=scopes, guidance=guidance)
+                    scopes=scopes, guidance=guidance, final_approval_required=True)
         delivery = importlib.import_module('.delivery', load_ownership().__package__)
         record = delivery.status(self.base, identifier)
         if record and record["status"] == "allocating" and record["worktree"] == str(work) and record["lead"] == self.args.coordinator:
@@ -376,14 +380,21 @@ class Tasks:
             record = delivery.status(self.base, task["task_id"])
             state = task.get("archive", {})
             if state.get("verified_head"):
-                record.update(status="archived", verified_sha=state["verified_head"],
-                              verified_by=record.get("verified_by") or task["coordinator"], cleanup="released")
+                record.update(status="archived", merge_sha=state["integrated"], verified_sha=state["verified_head"],
+                              verified_by=state.get("verified_by") or record.get("verified_by") or task["coordinator"],
+                              cleanup="released")
                 delivery.save(record)
         if task.get('archive', {}).get('verified_head'):
             state = task['archive']
             data.setdefault('archive_receipts', {})[task['task_id']] = {
-                key: state[key] for key in ('source', 'integrated', 'verified_head', 'accepted_by', 'uat',
+                key: state[key] for key in ('source', 'integrated', 'verified_head', 'verified_by', 'accepted_by', 'uat',
                                             'accept_verification', 'verification', 'product_status') if key in state}
+            if self.approval.required(task):
+                data['archive_receipts'][task['task_id']].update(
+                    final_approval=(dict(portfolio=task['portfolio'], request_id=state.get('approval_request_id'))
+                                    if task.get('portfolio') else task['final_approval']),
+                    integration_actor=state.get('integration_actor'),
+                    integration_generation=state.get('integration_generation'), knowledge=state['knowledge'])
         data['tasks'].remove(task)
         self.save(data)
 
@@ -476,20 +487,22 @@ class Tasks:
             work = moved
         self.git(self.base, 'worktree', 'remove', str(work))
 
-    def default(self):
+    def default(self, allow_project_branch=False):
         origin = self.git(self.base, 'config', '--get-all', 'remote.origin.url', check=False)
         if origin.returncode == 0 and len(origin.stdout.splitlines()) != 1:
             self.fail('origin URL이 여러 개여서 아카이빙 대상을 확정할 수 없습니다.')
         if origin.returncode == 0:
             output = self.git(self.base, 'ls-remote', '--symref', 'origin', 'HEAD').stdout
-            match = re.search(r'ref: refs/heads/(main|master)\s+HEAD', output)
+            pattern = r'ref: refs/heads/([^\s]+)\s+HEAD' if allow_project_branch else r'ref: refs/heads/(main|master)\s+HEAD'
+            match = re.search(pattern, output)
             if not match:
                 self.fail('origin 기본 main/master 브랜치를 확인할 수 없습니다.')
             branch = match[1]
         else:
             branch = self.git(self.base, 'symbolic-ref', '--short', 'HEAD').stdout.strip()
-        if branch not in ('main', 'master') or self.git(self.base, 'symbolic-ref', '--short', 'HEAD').stdout.strip() != branch:
-            self.fail('기준 checkout은 확인된 기본 main/master에 있어야 합니다.')
+        if ((not allow_project_branch and branch not in ('main', 'master')) or
+                self.git(self.base, 'symbolic-ref', '--short', 'HEAD').stdout.strip() != branch):
+            self.fail('기준 checkout은 확인된 프로젝트 기본 브랜치에 있어야 합니다.')
         return branch, origin.stdout.strip() if origin.returncode == 0 else None
 
     def verification_key(self, root, argv, head):
@@ -757,12 +770,19 @@ class Tasks:
         if not self.ancestor(integrated, remote):
             self.fail('최초 제품 push 커밋이 현재 원격 기본 이력에 없습니다.')
 
-    def publish(self, integrated, default):
+    def publish(self, integrated, default, *, approved=None):
         remote = self.published_tip(default)
         if not self.ancestor(integrated, remote):
             if not self.ancestor(remote, integrated):
                 self.fail('원격 기본 이력이 최초 검증한 통합 커밋과 갈라져 자원을 보존합니다.')
-            self.git(self.base, 'push', 'origin', f'{integrated}:refs/heads/{default}')
+            ref = f'refs/heads/{default}'
+            if approved and remote != approved['remote_base_sha']:
+                self.fail('게시 직전 원격 기본 SHA가 바뀌었습니다.')
+            if approved and not self.approval.allows_direct(self, approved):
+                self.fail('현재 원격 정책에서 직접 게시할 수 없습니다.')
+            # Git push가 광고된 원격 SHA를 대조한다. 승인 SHA의 조상 검사도 이미 통과했다.
+            lease = [f'--force-with-lease={ref}:{remote}'] if approved else []
+            self.git(self.base, 'push', *lease, 'origin', f'{integrated}:{ref}')
         self.verify_published(integrated, default)
 
     def cleanup_remote(self, task, state, default):
@@ -1002,6 +1022,8 @@ class Tasks:
         task = self.task(data)
         if self.args.actor != task['coordinator']:
             self.fail('전체 단계를 실행할 작업 코디네이터가 필요합니다.')
+        if self.approval.required(task):
+            self.fail('신규 작업은 final-approval 사용자 확인 후 배정된 단계별 archive로 실행하세요.')
         if task.get('product_delivery'):
             self.fail('제품 PR은 승인된 PR 묶음 통합 또는 단계별 절차를 사용하세요.')
         if any(row.get('parent_task') == task['task_id'] for row in data['tasks']):
@@ -1045,12 +1067,45 @@ class Tasks:
         finally:
             self.args.stage = 'all'
 
+    def final_approval(self):
+        data = self.read()
+        task = self.task(data)
+        if self.args.actor != task['coordinator']:
+            self.fail('최종 확인은 등록된 코디네이터 세션에서 요청하세요.')
+        if not self.approval.required(task):
+            return self.approval.pending(self, 'legacy_task', task=task['task_id'])
+        if task.get('portfolio'):
+            return self.approval.pending(self, 'portfolio_final_approval_required', **task['portfolio'])
+        children = [dict(task=row['task_id'], coordinator=row['coordinator'], scopes=row['scopes'],
+                         phase=row.get('archive', {}).get('state'), head=row.get('archive', {}).get('source'))
+                    for row in data['tasks'] if row.get('parent_task') == task['task_id']]
+        if children:
+            return self.approval.pending(self, 'subordinate_work_pending', task=task['task_id'], assignments=children)
+        archive = task.get('archive', {})
+        phase = archive.get('state')
+        if phase not in ('accepted', 'submission_pending'):
+            if task.get('final_approval') and phase in ('push_pending', 'cleanup_pending'):
+                print(json.dumps(task['final_approval'], ensure_ascii=False, indent=2))
+                return
+            return self.approval.pending(self, 'acceptance_pending', task=task['task_id'], phase=phase)
+        if phase == 'accepted' and not archive.get('uat'):
+            return self.approval.pending(self, 'uat_pending', task=task['task_id'])
+        role = 'integrate' if phase == 'accepted' else 'publish'
+        if not self.stage_actor(task, role, self.archive_policy()):
+            return self.approval.pending(self, 'assignment_pending', task=task['task_id'], role=role)
+        self.args.stage = role
+        self.args.verify_command = json.dumps(archive['verify_command'])
+        details = self.archive(inspect_stage=True, inspect_final=True)
+        return self.approval.issue(self, data, task, details, role)
+
     def archive(self, *, member=None, registry=None, apply_member=False, inspect_stage=False, approved_fast=None,
+                inspect_final=False,
                 retain=None, choice=None, host_ready=True, hold_reason=None, approved_resources=None):
         data = registry if member else self.read()
         task = member or self.task(data)
         if not member:
-            retain, choice = self.args.retain_resources, self.args.knowledge_decision
+            retain = self.args.retain_resources
+            choice = None if inspect_final else self.args.knowledge_decision
             if task.get('archive', {}).get('batch'):
                 self.fail('진행 중인 묶음은 archive-batch로 재개하세요.')
         if task['branch'] in ('main', 'master') or task['branch'].startswith('jal-harness/'):
@@ -1059,8 +1114,21 @@ class Tasks:
             self.fail('자식 작업이 남아 있습니다.')
         action = self.args.stage
         policy_mode = self.archive_policy()
-        if self.args.actor != self.stage_actor(task, action, policy_mode):
+        if not inspect_final and self.args.actor != self.stage_actor(task, action, policy_mode):
             self.fail('이 단계에 배정된 세션만 실행할 수 있습니다.')
+        approval_required = self.approval.required(task)
+        approval_grant = task.get('final_approval', {})
+        if approval_required and not inspect_final and action != 'accept':
+            if task.get('portfolio'):
+                from goal_runtime.portfolio_approval import grant_for
+                try:
+                    approval_grant = grant_for(self, task, action)
+                except ValueError as exc:
+                    self.fail(str(exc))
+            if approval_grant.get('status') != 'approved':
+                self.fail('최종 사용자 확인 대기: 코디네이터가 final-approval을 실행하세요.')
+            if choice:
+                self.fail('지식 선택은 코디네이터의 final-approval 화면에서 확인하세요.')
         if choice and action != 'publish':
             self.fail('게시 단계에서 지식 공유 결정을 적용하세요.')
         state = dict(task.get('archive', {}))
@@ -1091,19 +1159,30 @@ class Tasks:
             self.fail('검증 명령은 JSON argv 배열이어야 합니다.')
         if not isinstance(argv, list) or not argv or not all(isinstance(v, str) and v for v in argv):
             self.fail('검증 명령은 비어 있지 않은 문자열 argv 배열이어야 합니다.')
-        default, origin = self.default()
+        default, origin = self.default(approval_required)
+        if task['branch'] == default:
+            self.fail('프로젝트 기본 브랜치는 작업 정리 대상이 아닙니다.')
         product = None
         if task.get("product_delivery"):
             delivery = importlib.import_module('.delivery', load_ownership().__package__)
             delivery_pr = importlib.import_module('.delivery_pr', delivery.__package__)
             product = delivery.status(self.base, task["task_id"])
-            if (not product or not origin or product["repository"] != delivery.repository(origin)
-                    or product["target_branch"] != default or product["feature_branch"] != task["branch"]
+            if (not product or product["target_branch"] != default or product["feature_branch"] != task["branch"]
                     or product["worktree"] != task["worktree"] or product["lead"] != task["coordinator"]):
                 self.fail("제품 전달 배정과 아카이빙 대상이 다릅니다.")
-        if not self.clean(self.base):
-            self.fail('기준 checkout에 미커밋 자료가 있습니다.')
+            if origin and product["repository"] != delivery.remote_identity(self.base, product['publish_product']):
+                self.fail("제품 전달 배정의 원격 저장소가 바뀌었습니다.")
+            if product['publish_product'] and not origin:
+                self.fail("제품 PR의 원격 저장소를 확인할 수 없습니다.")
+            if not product['publish_product']:
+                product = None
+        intent = state.get('integration_intent') or {}
         base_head = self.git(self.base, 'rev-parse', 'HEAD').stdout.strip()
+        interrupted_checkout = (approval_required and action == 'integrate' and not inspect_final
+                                and base_head == intent.get('base') and intent.get('result')
+                                and self.approval.prepared_index(self, intent['result']))
+        if not self.clean(self.base) and not interrupted_checkout:
+            self.fail('기준 checkout에 미커밋 자료가 있습니다.')
         if resumable and (state.get('origin') != origin or state.get('default') != default):
             self.fail('최초 승인한 제품 원격·기본 브랜치가 바뀌었습니다. 범위를 다시 확인하세요.')
         if resumable and (state.get('source') != source or not self.ancestor(state['integrated'], base_head)):
@@ -1112,8 +1191,10 @@ class Tasks:
             self.fail('통합 후에는 소스 인수를 다시 실행할 수 없습니다.')
         if action == 'integrate' and (stage != 'accepted' or state.get('source') != source):
             self.fail('현재 작업 HEAD의 인수 통과 기록이 필요합니다.')
-        import product_pr_group
-        group = product_pr_group.members(self, data, task, action, argv, default, origin)
+        group = None
+        if getattr(self.args, 'with_task', None) or state.get('pr_group'):
+            import product_pr_group
+            group = product_pr_group.members(self, data, task, action, argv, default, origin)
         merges = None
         if group and action == 'verify':
             merges = product_pr_group.prepare_verify(self, data, group, base_head, default, policy_mode)
@@ -1184,6 +1265,20 @@ class Tasks:
             return self.work_candidates(work_reader, directories, explicit, policy)
         work_items, material_candidates = discover_work() if exists else ({}, [])
         local_material = self.material(work, material_candidates) if exists else None
+        copied = set(state.get('approval_base_material', []))
+        if approval_required and stage == 'submission_pending' and knowledge and inspect_final:
+            knowledge, refreshed = self.approval.refresh_knowledge(
+                self, reader, knowledge, state, work_items, policy, task['task_id'],
+                [row['task_id'] for row in data['tasks'] if row != task])
+            copied.update(refreshed)
+            policy = knowledge['original_policy']
+        elif approval_required and stage == 'submission_pending' and knowledge and action == 'publish':
+            approved = approval_grant['scope']
+            if approved['stages'] == ['publish']:
+                knowledge, refreshed = self.approval.refresh_knowledge(
+                    self, reader, knowledge, state, work_items, policy, task['task_id'],
+                    [row['task_id'] for row in data['tasks'] if row != task])
+                copied.update(refreshed)
         if origin and local_material and self.submission.POLICY in local_material and policy_sha256 is None:
             self.fail('작업 사본에만 있는 지속 정책은 기준 checkout의 공유 승인이 아닙니다. 해당 정책을 별도 보존한 뒤 재개하세요.')
         accepted = state.get('accept_verification')
@@ -1197,7 +1292,7 @@ class Tasks:
             if additions:
                 self.check_pinned(reader, pinned_knowledge, work_items)
             knowledge = self.knowledge_scope(reader, state, work_items, explicit, policy, task['task_id'], others)
-            if product:
+            if product and not approval_required:
                 # 레거시 자료는 로컬에 보존하고 중앙 제출은 리드가 확정한 DB 노트로 한정한다.
                 knowledge.update(candidates=[], policy_approved=[], outside_policy={}, status="no_candidates")
             if stage == 'cleanup_pending':
@@ -1223,7 +1318,9 @@ class Tasks:
                     self.fail('최초 아카이빙의 로컬 자료가 변경되어 원본과 작업 자원을 보존합니다.')
                 state['material'] = local_material
         if resumable and stage in ('submission_pending', 'cleanup_pending'):
-            self.check_pinned(reader, knowledge, work_items)
+            approved_work_items = {path: item for path, item in work_items.items()
+                                   if not copied.intersection([path, *(entry['path'] for entry in item['evidence_files'])])}
+            self.check_pinned(reader, knowledge, approved_work_items)
         if exists and stage not in ('submission_pending', 'cleanup_pending'):
             # 최초 실행·push_pending은 검증·병합·push·상태 기록 전에 확실한 자료 충돌을 거부한다.
             self.precheck_material(work, source, base_head, state.get('material', local_material))
@@ -1244,7 +1341,7 @@ class Tasks:
         details['uat'] = getattr(self.args, 'uat', None) or state.get('uat')
         details['cleanup_targets'] = ([resources['path']] if resources['exists'] else []) + (
             ['refs/heads/' + task['branch']] if resources['local_tip'] else []) + (
-            ['origin/' + task['branch']] if remote_current else [])
+            ['origin/' + task['branch']] if remote_current and not approval_required else [])
         details['auxiliary_resources'] = self.remaining_resources(task)
         details['cleanup_targets'].extend(entry['path'] for entry in details['auxiliary_resources'])
         details['verification_key'] = self.verification_key(work if exists else self.base, argv, source)
@@ -1264,6 +1361,11 @@ class Tasks:
                                          head_sha=source, base_sha=product["base_sha"],
                                          observed_target=self.remote_tip("refs/heads/" + default),
                                          url=product.get("url"))
+        details['central_enabled'] = central_enabled
+        details['approval_base_material'] = sorted(copied)
+        grant = None
+        if approval_required and action in ('integrate', 'publish') and not inspect_final:
+            grant = self.approval.reconcile(self, details, action, approval_grant)
         if member:
             if not apply_member:
                 return details
@@ -1356,6 +1458,12 @@ class Tasks:
             if action == 'integrate':
                 if state['default'] != default or state['origin'] != origin or state['policy_sha256'] != policy_sha256:
                     self.fail('인수 이후 게시 대상이나 정책이 바뀌었습니다.')
+                if grant:
+                    self.approval.authorize_lead(self, task, grant)
+                    state['integration_actor'] = self.args.actor
+                    state['integration_generation'] = task.get('integration_generation', 1)
+                    if task.get('portfolio'):
+                        state['approval_request_id'] = grant['request_id']
                 if product:
                     if product.get("note_decision") not in ("none", "confirmed"):
                         self.fail("제품 리드가 완료 노트 또는 제출할 지식 없음을 먼저 확정해야 합니다.")
@@ -1364,14 +1472,22 @@ class Tasks:
                     if group:
                         state["pr_group"] = group
                         checkpoint(stage)
-                    observed = delivery_pr.stage(product, "merge", source)
+                    observed = (self.approval.merge_pr(self, product, grant['scope'], state, checkpoint) if grant
+                                else delivery_pr.stage(product, "merge", source))
                     integrated = observed["merge_sha"]
                     self.git(self.base, "fetch", "--no-tags", "origin", "refs/heads/" + default)
                     parents = self.git(self.base, "show", "-s", "--format=%P", integrated).stdout.split()
                     if (len(parents) != 2 or parents[1] != source
+                            or (grant and parents[0] != grant['scope']['base_sha'])
                             or self.git(self.base, "rev-parse", "FETCH_HEAD").stdout.strip() != integrated):
                         self.fail("원격 병합 SHA와 실제 기본 브랜치가 다릅니다.")
-                    self.git(self.base, "merge", "--ff-only", integrated)
+                    if grant:
+                        state['integration_intent']['result'] = integrated
+                        checkpoint(stage)
+                        if base_head != integrated:
+                            self.approval.apply_ref(self, grant['scope']['target_ref'], grant['scope']['base_sha'], integrated)
+                    else:
+                        self.git(self.base, "merge", "--ff-only", integrated)
                     if self.git(self.base, "rev-parse", "HEAD").stdout.strip() != integrated:
                         self.fail("기준 checkout과 호스트 병합 SHA가 다릅니다.")
                     state["integrated"] = integrated
@@ -1380,6 +1496,9 @@ class Tasks:
                     product.update(status="merged", merge_sha=integrated)
                     delivery.save(product)
                     checkpoint("push_pending")
+                    return
+                if grant:
+                    self.approval.integrate_local(self, grant['scope'], state, checkpoint)
                     return
                 merged = self.git(self.base, 'merge', '--ff-only' if approved_fast else '--no-edit', source, check=False)
                 if merged.returncode:
@@ -1395,6 +1514,11 @@ class Tasks:
                 if group:
                     product_pr_group.verify(self, data, group, argv, base_head, default)
                     return
+                if (approval_required and not getattr(self.args, 'reverify', False)
+                        and state.get('verified_head') == base_head
+                        and state.get('verification', {}).get('exit_code') == 0):
+                    print(f'[확인] 검증 기록이 있는 통합 SHA: {base_head}')
+                    return
                 state.pop('verified_head', None)
                 checkpoint(stage)
                 key = self.verification_key(self.base, argv, base_head)
@@ -1403,6 +1527,7 @@ class Tasks:
                 if not reuse:
                     self.verify(self.base, argv, base_head)
                 state['verification'] = dict(key, exit_code=0, reused=reuse)
+                state['verified_by'] = self.args.actor
                 state.update(verified_head=base_head, verify_command=argv)
                 if product:
                     product.update(verified_sha=base_head, verified_by=self.args.actor,
@@ -1416,7 +1541,7 @@ class Tasks:
                     if product:
                         self.verify_published(state['integrated'], default)
                     else:
-                        self.publish(state['integrated'], default)
+                        self.publish(state['integrated'], default, approved=grant['scope'] if grant else None)
                 state['product_status'] = 'pushed' if origin else 'integrated_locally'
                 checkpoint('submission_pending')
             elif origin:
@@ -1425,13 +1550,20 @@ class Tasks:
             if stage != 'cleanup_pending':
                 if exists:
                     copies = self.resumed_material(work_reader, state['material'], selected) if stage == 'submission_pending' else state['material']
+                    if copied:
+                        copies = {path: digest for path, digest in copies.items() if path not in copied}
+                        state['approval_base_material'] = sorted(copied)
                     if previous_decision.get('choice') == 'persist' or batch_policy:
                         copies.pop('.jal-harness/submission-policy.json', None)
                     self.preserve(work, copies)
                 self.check_pinned(reader, knowledge, {})
                 if origin and selected and central_enabled:
+                    if grant and grant['decision'] and knowledge.get('decision') != grant['decision']:
+                        knowledge['decision'] = grant['decision']
+                        checkpoint('submission_pending')
                     if not self.submit_knowledge(state, checkpoint):
-                        return 2
+                        if not grant or (knowledge['decision'] or {}).get('choice') != 'defer':
+                            return 2
                 else:
                     knowledge['status'] = 'preserved_offline' if selected else 'no_candidates'
                 state['preserved_material'] = self.preserved_files(reader, state['material'], selected)
@@ -1439,6 +1571,7 @@ class Tasks:
             elif exists:
                 # 예전 cleanup_pending은 참조 파일을 복사하지 않았을 수 있으므로 삭제 전에 복구한다.
                 copies = self.resumed_material(work_reader, state['material'], selected)
+                copies = {path: digest for path, digest in copies.items() if path not in copied}
                 if previous_decision.get('choice') == 'persist' or batch_policy:
                     copies.pop('.jal-harness/submission-policy.json', None)
                 self.preserve(work, copies)
@@ -1451,7 +1584,7 @@ class Tasks:
                 self.fail('정리 직전 작업 경로 또는 로컬 ref가 변경되었습니다.')
             if scoped and self.scoped_cleanup(task) != scoped:
                 self.fail('archive_cleanup_intent_changed')
-            if origin and not member:
+            if origin and not member and not grant:
                 self.cleanup_remote(task, state, default)
                 checkpoint('cleanup_pending')
             if not self.clean(self.base) or (exists and not self.clean(work)):
@@ -1463,7 +1596,7 @@ class Tasks:
             print(json.dumps(dict(product=state.get('product_status'), integrated=state['integrated'],
                                   knowledge=knowledge.get('status'), submissions=knowledge['submitted']),
                              ensure_ascii=False))
-            if retain:
+            if retain or (grant and not self.approval.cleanup_is_idle(self, task, grant)):
                 state['host_cleanup_ready'] = host_ready
                 checkpoint('cleanup_pending')
                 if host_ready:
@@ -1522,6 +1655,8 @@ def run(args, namespace):
     if args.command == 'archive-batch':
         from batch_archive import BatchArchive
         def command():
+            if any(tasks.approval.required(t) and t['task_id'] in args.task for t in tasks.read()['tasks']):
+                tasks.fail('신규 작업은 최종 확인이 필요한 단계별 archive로 실행하세요.')
             if any(t.get("product_delivery") and t["task_id"] in args.task for t in tasks.read()["tasks"]):
                 tasks.fail("제품 PR이 있는 작업은 배정된 독립 세션의 단계별 archive에서 병합하세요.")
             return BatchArchive(tasks).run()
@@ -1530,14 +1665,31 @@ def run(args, namespace):
                 return command()
         return command()
     if args.command == 'task-status':
-        print(json.dumps(tasks.read(), ensure_ascii=False, indent=2))
+        data = tasks.read()
+        for task in data['tasks']:
+            if tasks.approval.required(task):
+                task['final_approval_status'] = tasks.approval.observe_status(tasks, task)
+        print(json.dumps(data, ensure_ascii=False, indent=2))
         return
+    if args.command == 'final-approval':
+        with locked(tasks.merge_lock), locked(tasks.lock):
+            return tasks.final_approval()
+    if args.command == 'task-lead-transfer':
+        with locked(tasks.merge_lock), locked(tasks.lock):
+            return tasks.approval.transfer(tasks)
+    if args.command == 'active-work':
+        from active_work import rebuild
+        if args.apply:
+            with locked(tasks.lock):
+                return rebuild(tasks)
+        return rebuild(tasks)
     command = {'task-start': tasks.start, 'task-assign': tasks.assign, 'task-resource': tasks.register_resource,
                'task-release': tasks.release, 'archive': tasks.archive_all if getattr(args, 'stage', None) == 'all' else tasks.archive}[args.command]
     if not args.apply:
         return command()
     if args.command == 'archive':
-        if tasks.task(tasks.read()).get("product_delivery"):
+        task = tasks.task(tasks.read())
+        if task.get("product_delivery"):
             from goal_runtime import host, store
             database = store.database_path(tasks.base)
             from contextlib import ExitStack
@@ -1549,10 +1701,14 @@ def run(args, namespace):
                 return sorted(ids)
             ids = lock_ids()
             with ExitStack() as locks:
+                if binding := task.get('portfolio'):
+                    from goal_runtime.portfolio import portfolio_lock
+                    locks.enter_context(portfolio_lock(binding['central'], binding['feature']))
                 for identifier in ids:
                     locks.enter_context(host.attempt_lock(database, "delivery:" + identifier, wait=True))
                 with locked(tasks.merge_lock), locked(tasks.lock):
-                    if ids != lock_ids():
+                    current = tasks.task(tasks.read())
+                    if ids != lock_ids() or current.get('portfolio') != task.get('portfolio'):
                         tasks.fail("잠금 대기 중 PR 묶음 구성이 바뀌었습니다. 새 계획을 확인하세요.")
                     return command()
         with locked(tasks.merge_lock), locked(tasks.lock):

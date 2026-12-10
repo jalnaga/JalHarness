@@ -1,6 +1,7 @@
 """목표 요청의 필드와 계획 그래프를 검증한다."""
 
 from graphlib import CycleError, TopologicalSorter
+import json
 
 
 class GoalError(ValueError):
@@ -37,11 +38,15 @@ def validate_delivery_plan(tasks, edges):
             raise GoalError("overlapping_protected_tests")
 
 
-def fields(value, required, optional=()):
+def fields(value, required, optional=(), *, location=None):
     if not isinstance(value, dict):
-        raise GoalError("invalid_request")
+        raise GoalError("invalid_request" if location is None else f"expected_object:{location}")
     if not set(required) <= value.keys() <= set(required).union(optional):
-        raise GoalError("invalid_request")
+        if location is None:
+            raise GoalError("invalid_request")
+        extra = sorted(value.keys() - set(required) - set(optional))
+        missing = sorted(set(required) - value.keys())
+        raise GoalError(f"invalid_plan_fields:{location}:unexpected={json.dumps(extra)[:240]}, missing={json.dumps(missing)}")
 
 
 def text(value):
@@ -62,6 +67,21 @@ def integer(value, minimum=0):
 def array(value):
     if not isinstance(value, list):
         raise GoalError("invalid_request")
+    return value
+
+
+def verification_argv(value):
+    if not isinstance(value, list) or not value:
+        raise GoalError("invalid_verification_argv")
+    for argument in value:
+        if not isinstance(argument, str) or "\0" in argument:
+            raise GoalError("invalid_verification_argv")
+        try:
+            argument.encode("utf-8")
+        except UnicodeEncodeError:
+            raise GoalError("invalid_verification_argv") from None
+    if not value[0].strip():
+        raise GoalError("invalid_verification_argv")
     return value
 
 
@@ -91,16 +111,51 @@ def plan_graph(tasks, dependencies):
     seen = set()
     cancelled = set()
     graph = TopologicalSorter()
-    for row in array(tasks):
+    for index, row in enumerate(array(tasks)):
+        location = f"tasks[{index}]"
         details = ("name", "deliverable", "verification", "role", "complexity", "pr_unit", "model", "effort")
-        fields(row, ("task_id", "scope", "priority", "status"), details)
+        fields(row, ("task_id", "scope", "priority", "status"),
+               (*details, "verification_argv", "workspace", "project_checks", "notice_task"), location=location)
+        task_id = row["task_id"]
+        text(task_id)
         if "effort" in row and "model" not in row:
-            raise GoalError("model_required")
+            raise GoalError(f"model_required:{task_id}")
+        if "verification_argv" in row:
+            try:
+                verification_argv(row["verification_argv"])
+            except GoalError as exc:
+                raise GoalError(f"{exc}:{location}.verification_argv") from exc
+        if row.get("workspace", "shared") not in ("shared", "separate"):
+            raise GoalError("invalid_workspace_mode")
+        if "notice_task" in row:
+            text(row["notice_task"])
+            if row["scope"] or row.get("role") != "accept":
+                raise GoalError("invalid_notice_recheck")
+        if "project_checks" in row:
+            checks = array(row["project_checks"])
+            if not checks:
+                raise GoalError("missing_project_checks")
+            ids = set()
+            for index, check in enumerate(checks):
+                check_path = f"{location}.project_checks[{index}]"
+                fields(check, ("criterion_id", "method"), ("argv", "github"), location=check_path)
+                text(check["criterion_id"])
+                unique(ids, check["criterion_id"])
+                text(check["method"])
+                if "argv" not in check and "github" not in check:
+                    raise GoalError("missing_project_check_source")
+                if "argv" in check:
+                    try:
+                        verification_argv(check["argv"])
+                    except GoalError as exc:
+                        raise GoalError(f"{exc}:{check_path}.argv") from exc
+                if "github" in check:
+                    fields(check["github"], ("name", "app_id"), location=check_path + ".github")
+                    text(check["github"]["name"])
+                    integer(check["github"]["app_id"], 1)
         for key in details:
             if key in row and (key != "pr_unit" or row[key] is not None):
                 text(row[key])
-        task_id = row["task_id"]
-        text(task_id)
         unique(seen, task_id)
         scope(row["scope"])
         integer(row["priority"], -(2**63))

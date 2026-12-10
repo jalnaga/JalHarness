@@ -56,3 +56,19 @@ Version 0.6.9 supports standalone goal.run with authenticated Codex and Claude C
 Version 0.6.10 adds the jal-harness-dashboard skill to open existing goals and review knowledge candidates from completed goals. Central and project installations can preview and apply the managed asset update from 0.6.9.
 
 Version 0.6.11 updates project and central guidance for fixed leads and coordinators, optional specialist workers, and grouped integration verification. Preview the managed update from 0.6.10 before applying it.
+
+Version 0.6.12 adds local reviews, lead verification, host-confirmed final approval, and shared progress views. Preview the managed update from 0.6.11 and resume previously approved work from its recorded stage.
+
+## 기존 작업 상태 이전
+
+새 플러그인 코드를 로드한 뒤 `goal-dashboard.py --project "current=CHECKOUT" --status`로 기존 작업 ID·브랜치·담당자와 재개 지점을 확인한다. JSON 소유권 전환이 필요한 설치에서는 기준 checkout의 `project-workflow.py ownership-migrate CHECKOUT` 미리보기와 적용을 사용한다.
+
+`project-workflow.py active-work CHECKOUT`은 작업 안내 재생성을 미리 본다. 원본 SHA-256과 공통 Git 디렉터리의 로컬 백업 경로를 확인한 뒤 같은 명령에 `--apply --expect-plan PLAN_SHA256`을 붙인다. 원본 전체를 바이트 단위로 백업한 뒤 기준 checkout에 안내를 만들고 수동 기록도 화면 아래에 보존한다. 수동 배정이 실제 경로·ref·등록 담당자와 일치하는지는 확인 표시에서 검토한다. 화면을 다시 생성할 때도 새 미리보기를 사용한다.
+
+기존 조합을 등록된 세션 프로젝트로 옮길 때는 다음 명령으로 원래 소유 목표·구성원 목표·revision·상태 해시와 양쪽 DB를 확인한다.
+
+```text
+python -B "<plugin-root>/scripts/lead-portfolio.py" CENTRAL move --checkout CHECKOUT --feature FEATURE --actor COORDINATOR
+```
+
+현재 코디네이터가 확인한 계획에 `--apply --expect-plan PLAN_SHA256`을 붙인다. SQLite 파일 두 개를 원자적으로 전환할 수 있는 rollback journal 구성이 필요하다. 진행 중인 archive 실행은 종료 상태를 먼저 확인한다. 적용 응답이 끊기면 같은 명령과 해시로 재시도한다. 이동 뒤에도 소유 목표와 저장소별 실행·검증·승인 기록을 기존 참조로 확인한다.

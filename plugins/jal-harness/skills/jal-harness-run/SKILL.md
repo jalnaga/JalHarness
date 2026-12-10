@@ -1,21 +1,25 @@
 ---
 name: jal-harness-run
-description: Complete an ordinary project task through goal.run when a lead in a JalHarness project is asked to produce a verified deliverable, including reconciling records with files, completing a result table, or implementing and checking a change. Apply even when the user does not name JalHarness. Skip dispatched workers, general questions, and requests limited to advice or planning.
+description: Run, resume, or inspect work in an installed JalHarness project when the user asks for a verified deliverable, changes across related repositories, or progress on an existing goal. Apply when the user does not name JalHarness. Skip dispatched workers, general questions, and requests limited to advice or planning.
 ---
 
 # JalHarness 프로젝트 작업 실행
 
-프로젝트 선택이나 기존 작업 합류를 요청받으면 아래 프로젝트 선택 절차를 따른다. 현재 Git 루트에 `.jal-harness/project.json`이 있고 사용자가 리드에게 프로젝트 산출물을 맡긴 경우 사용한다. Orca 배정 메시지, 작업 지시서 또는 기존 목표의 시도 ID를 받은 워커는 자신의 배정을 수행한다. 초기화·진단·설정·게시 등 별도 절차가 있는 요청에는 해당 절차를 따른다.
+현재 Git 루트의 `.jal-harness/project.json`과 저장소의 역할별 시작 절차를 먼저 확인한다. Orca 배정 메시지, 작업 지시서 또는 기존 목표의 시도 ID를 받은 워커는 자기 배정을 수행한다. 리드로 등록된 세션은 같은 배정을 사용한다. 코디네이터 소유권이 불명확하면 기준 checkout의 ACTIVE_WORK, `task-status --json` 및 호스트의 세션을 먼저 대조한다. 조회 요청에는 `goal.snapshot`·`goal.resume`을 사용한다. 재개 요청에는 기존 ID·배정·원문을 사용한다. 초기화·진단·설정·게시 등 별도 절차가 있는 요청에는 해당 절차를 따른다.
 
-자료 대조나 구현에 착수하기 전에 설치된 이 스킬로 목표 실행기를 호출한다. 이 SKILL.md의 실제 파일 경로(링크는 해석)의 상위 `skills/jal-harness-run`을 제외한 디렉터리가 플러그인 루트다.
+설치된 이 스킬의 실제 파일 경로(링크는 해석)의 상위 `skills/jal-harness-run`을 제외한 디렉터리가 플러그인 루트다. 다른 저장소의 소비자·공급자·참조 프로젝트가 관련되면 세션 프로젝트에서 아래 중앙 관계 계획을 먼저 작성한다. 한 저장소의 파일 편집은 단일 저장소 실행으로 진행한다. 자료 대조와 읽기 전용 산출물은 기존 `goal.run` 요청 형식을 사용한다.
+
+“이어서 해”를 받으면 먼저 `goal-dashboard.py --project "current=CHECKOUT" --status`로 기존 작업과 담당자를 찾는다. 기존 goal은 `goal.snapshot`과 `goal.resume`에서 원래 시도와 실행 키를 읽는다. 시작 응답이 유실됐거나 세션 상태를 확인해야 하면 배정된 리드가 같은 시도에 `worker.reconcile`을 실행하고 기존 세션을 조회한다. 호스트가 이 시도의 결과를 확인할 수 없으면 소유권과 시도를 유지하고 확인할 세션을 보고한다. 확인된 goal은 같은 ID와 요청으로 진행한다.
+
+기존 lead 배정은 `project-workflow.py join --task 기존ID --json`의 현재 세션과 재개 명령을 확인한다. archive 기록은 원래 배정된 담당자와 검증 명령으로 기록된 단계부터 재개한다. 포트폴리오에서는 확인된 제품 반영을 다시 지시하지 않고 조회에 표시된 다음 프로젝트와 담당자를 사용한다. 단순 진행 질문에는 jal-harness-dashboard의 상태 조회를 사용한다.
 
 ```text
 python -B <plugin-root>/scripts/goal-workflow.py <project-git-root> goal.run
 ```
 
-별도 리드 배정이 없는 새 작업마다 UUID를 하나 생성하고 호출 전에 대화에 남긴다. 표준 입력에는 `{"goal_id":"<UUID>","request":"<사용자의 요청 원문>"}`을 JSON 직렬화하여 UTF-8로 보낸다. 원문을 셸 명령으로 보간하지 않는다. 동일 작업이 중단되거나 응답이 유실되면 같은 프로젝트·ID·원문으로 재개한다. 실행 중인 프로세스가 있으면 그 출력을 계속 관찰한다.
+별도 리드 배정이 없는 새 작업마다 작업 ID를 하나 정하고 호출 전에 대화에 남긴다. 표준 입력은 UTF-8 JSON으로 직렬화한다. 읽기 전용 산출물에는 `goal_id`와 사용자의 원문 `request`를 보낸다. 파일을 변경하는 요청에는 아래 단일 저장소 필드를 모두 포함하여 등록된 리드 `actor`와 `delivery`를 함께 보낸다. 원문을 셸 명령으로 보간하지 않는다. 동일 작업이 중단되거나 응답이 유실되면 같은 프로젝트·ID·원문과 배정으로 재개한다.
 
-사용자가 워커별 모델이나 effort를 지정하면 담당 작업과 모델의 대응을 요청 원문에 보존한다. 계획에는 각 작업의 선택적 `model`과 `effort`를 기록한다. 요청 최상위의 `model`은 모든 워커에 동일한 모델을 지정할 때 사용한다. 작업별 선택을 생략하면 프로젝트·개인 정책 순서로 적용하며, 정책이 없으면 현재 리드의 에이전트 계열을 사용한다.
+사용자가 워커별 모델이나 effort를 지정하면 담당 작업과 모델의 대응을 요청 원문에 보존한다. 계획에서 각 작업의 `model`과 `effort`는 선택 사항이다. `effort`를 지정하려면 같은 작업에 `model`을 반드시 명시한다. 요청 최상위의 `model`은 모든 워커에 동일한 모델을 지정할 때 사용한다. 작업별 선택을 생략하면 프로젝트·개인 정책 순서로 적용하며, 정책이 없으면 현재 리드의 에이전트 계열을 사용한다.
 
 로그인된 Codex 또는 Claude Code 세션과 Orca에서 실행할 수 있습니다. 일반 터미널이나 자동화에서는 환경 변수 `JAL_GOAL_HOST`에 `codex`, `claude`, `orca` 중 하나를 지정합니다. 외부 어댑터 `JAL_GOAL_HOST_ARGV`가 있으면 우선 사용합니다. 목표를 재개하면 최초 호스트에서 진행합니다. 대시보드는 대화형 리드에서 열리며 `JAL_GOAL_DASHBOARD_OPEN=1`로 요청하거나 `0`으로 끌 수 있습니다. 대시보드 URL이 출력되면 사용자에게 전달한다. 종료 응답에서 결과표 등 요청한 산출물과 검증 근거를 읽어 보고하고, 보류 상태이면 사유를 전한다. 원격 게시·병합 같은 외부 변경은 별도 승인 범위를 따른다.
 
@@ -25,7 +29,25 @@ python -B <plugin-root>/scripts/goal-workflow.py <project-git-root> goal.run
 
 편집 목표에서 `ownership_migration_required`가 발생하면 기준 checkout에서 `project-workflow.py ownership-migrate <base>` 미리보기로 기존 소유권과 전환 범위를 확인한다. 코디네이터가 해당 전환을 승인한 뒤 같은 명령에 `--apply --expect-plan <PLAN_SHA256>`을 붙여 적용하고 같은 목표 ID와 원문으로 재개한다.
 
-편집 결과는 고정된 Git 커밋에서 검증합니다. Codex가 없는 Claude Code 환경에서도 `jal-check-text`는 UTF-8 파일 전체를 비교합니다. CRLF와 LF는 동등하게 처리하며 마지막 줄바꿈을 포함한 다른 차이는 실패합니다. `jal-check-utf8-exact`는 줄바꿈까지 바이트 단위로 비교합니다. 사용자가 지정한 테스트 등 임의 명령을 실행하려면 Claude Code로 작업할 때도 Codex CLI가 설치되어 있고 읽기 전용 샌드박스가 동작해야 합니다. 샌드박스를 사용할 수 없으면 해당 검사는 실패로 보고합니다. 요청된 명령의 검증 결과와 실제 실행 근거를 보고한다.
+## 단일 저장소 실행
+
+1. 기준 checkout, 등록된 통합 리드 세션, 편집 범위, 의존성과 프로젝트의 검사 절차를 확인한다. 다른 작업의 소유권과 범위를 대조한다. 신규 작업은 Git ref로 유효한 slug를 정하고 `feature/<slug>`로 계획한다. 충돌하면 전체 작업에 사용할 새 공통 브랜치를 사용자와 결정한다. 등록된 브랜치는 저장한 이름으로 재개한다. 로컬 작업이 기본이며 원격 초안 PR 게시를 사용자가 선택한 경우 대상 저장소·remote·브랜치를 함께 확인한다.
+2. 사용자에게 범위와 계획을 확인받고 리드가 내부 호출을 구성한다. 사용자는 작업 ID나 JSON을 작성할 필요가 없다. `goal.run`에 `goal_id`, `actor`, `request`, `delivery`를 보낸다. `actor`는 확인한 통합 리드 ID다. `delivery`는 `repository`(origin이 없으면 프로젝트 ID), `scope`, `publish_product`와 `workflow: "single-repo"`를 포함한다. 브랜치 이름을 따로 승인받았으면 `branch`를 전달한다. `plan_only: true`로 등록된 작업에서 계획만 확인하고, 편집 배정을 시작할 때 같은 요청에서 이 필드를 뺀다. 기존 `delivery.status`에서 등록된 입력을 복구할 수 있다.
+
+   ```json
+   {"goal_id":"<task-id>","actor":"<등록된 리드 ID>","request":"<사용자 요청 원문>","delivery":{"repository":"<저장소 ID>","scope":["src"],"publish_product":false,"workflow":"single-repo"},"plan_only":true}
+   ```
+
+3. `goal.resume`과 `goal.snapshot`으로 작업과 실제 워커 상태를 확인한다. 겹치지 않는 직접 배정은 병행할 수 있다. 분리 편집은 계획에 `workspace: "separate"`를 지정한다. 워커는 지정 범위와 필요한 검사를 보고하고 공유 인덱스의 커밋은 리드가 관리한다. 추가 리드는 배정 시작 전에 `review.lead.assign`으로 `lead_id`, `scope`를 등록하고 배정된 하위 worktree에서 자기 범위를 작업한다. 추가 리드는 자기 `actor`, `lead_id`, `head_sha`로 `review.request`를 호출한다. 로컬 검토 대상은 공통 작업 브랜치다.
+4. 로컬 검토에는 `goal_id`, `actor`, `lead_generation`, 재시도용 `operation_id` 및 `review_id`, `head_sha`를 전달한다. `goal.snapshot`의 `review_units`에서 실제 diff, 기준 SHA, 작업 SHA와 결합 검사 SHA를 확인한다. `review.decide`는 `outcome`에 `changes_requested`, `held`, `approved`를 받고 `reason`을 기록한다. 헤드나 대상이 바뀌면 워커 결과는 `review.refresh`, 추가 리드 결과는 `review.request`로 갱신하고 새 diff와 근거를 검토한다. 승인한 결과는 `review.apply`로 공통 브랜치에 반영한다. 분리 브랜치의 로컬 검토 상태와 원격 초안 PR 상태를 각각 확인한다.
+5. 프로젝트의 준비·검사 명령을 기준별 `project_checks`에 계획한다. 승인된 준비 절차는 한 검사 진입점에 포함할 수 있다. 리드는 같은 SHA의 깨끗한 checkout을 확인하거나 `review.checkout`으로 분리한다. `review.preview`에 추가로 `criterion_id`, 검사 `checkout`, 필요한 경로·네트워크 등 `access`를 보내 정확한 argv·저장소·checkout·SHA를 사용자에게 보여 준다. 호스트의 승인 경로에서 해당 검사와 자식 프로세스의 실행 권한을 확인한다. 허용된 범위에서 `review.execute`에 같은 값과 `expect_plan`을 전달한다. 명령 접근 거부·환경 준비 실패·실행기 부재에서는 보류하고 기록한 편집 SHA를 보존한다. 출처가 불분명한 코드나 의존성·실행 훅은 해당 출처를 승인한 격리 실행기에서만 실행한다.
+6. 계획에서 신뢰하는 GitHub 검사 이름과 앱 ID를 `project_checks[].github`의 `name`, `app_id`로 지정할 수 있다. 접근 권한이 있는 리드는 `review.ci`에 기준 ID와 `job_id`를 보내 저장소·SHA·검사·앱·완료 상태를 직접 대조한다. CI가 게시를 요구하면 승인받은 작업 브랜치의 초안만 `delivery.commit`으로 게시한다. 게시 승인이 없는 작업은 로컬 결과와 CI 대기를 기록한다.
+7. 관측한 실행 상태·로그와 실제 충족한 기준을 대조한다. `review.verdict`에 `criterion_id`, `outcome`(`passed`, `failed`, `held`), `evidence_ref`(실행 로그 또는 CI 관측 참조), `reason`을 남긴다. 워커의 성공 문장이나 최종 JSON은 검사 근거로 사용하지 않는다. 수집 성공은 수집 기준에 귀속한다. 통합 결과의 검토를 요청받으면 같은 방식으로 검증하고 기존 작업을 재개한다. Claude의 워커 도구는 Read·Glob·Grep이며 검사 실행은 승인받은 리드 호스트가 담당한다.
+8. 리드는 `notice.publish`에 `recipients`(대상 작업 ID), `body`, `evidence_ref`, `required`를 전달한다. Orca 워커는 실행 중 inbox를 확인한다. 네이티브 워커에는 다음 허용된 턴이나 독립 인수에 미확인 필수 공지를 전달한다. 전달과 근거 있는 확인을 구분하고, 적용이나 유지 판단이 확인된 뒤 후속 작업을 시작한다.
+
+반영된 네이티브 분리 워커의 작업공간은 `review.retire`로 정리할 수 있다. 호스트 종료 여부나 깨끗한 작업공간을 확인할 수 없으면 상태를 보고하고 경로를 보존한다.
+
+프로젝트 검사 CLI의 미리보기 해시는 표시 범위를 고정한다. 호스트의 실제 실행 권한은 그 호스트에서 확인한다. 편집 검토 반영 대상은 공통 작업 브랜치다. 기본 브랜치 반영과 원격 게시는 각각 승인한 범위에서 수행한다.
 
 ## 프로젝트 선택과 터미널 합류
 
@@ -57,6 +79,24 @@ project-workflow.py lead --project ID --task TASK --host codex --request-file RE
 
 독립 프로젝트 PR들을 묶은 기존 상위 기능을 아카이빙하려면 `feature_id`와 상위 기능 리드의 `actor`를 UTF-8 JSON 파일에 기록하고 `lead-portfolio.py <central> merge --request <JSON 파일>`을 실행한다. 실패 지점부터 재개할 때는 같은 요청 파일과 명령을 사용한다. 조합 노트 제출과 패키지 발행은 각각 별도 절차로 진행한다.
 
+## 중앙 관계를 사용하는 여러 프로젝트 작업
+
+코디네이터는 요청을 받은 프로젝트의 checkout에서 설치된 `lead-portfolio.py CENTRAL plan --request PLAN.json`을 실행한다. 공통 `feature_id`와 코디네이터 `actor`를 넣는다. `change`는 최초 변경할 프로젝트 ID 배열이며 생략하면 현재 프로젝트를 사용한다. `research`에는 조사 ID를, `required_relationships`에는 반드시 확인할 [선행, 후행] 쌍을 넣는다.
+
+중앙 기본 이력의 `.jal-harness/project-relations.json`은 `[{"producer":"library","consumer":"plugin","kind":"dependency"},{"producer":"library","consumer":"specs","kind":"research"}]` 형식이다. `projects --json`에서 중앙 SHA와 캐시 상태를 확인한다. 레지스트리의 도메인과 기존 checkout의 패키지 의존 선언에서 찾은 후보는 근거 위치와 불확실성을 함께 보여 준다. 리드가 찾은 프로젝트 문서의 근거는 `project_evidence`에 `producer`, `consumer`, `path`, 판정에 사용한 문자열 `match`를 넣어 추적 커밋의 행과 대조한다. 사용자가 이번 작업에 포함한 후보만 `include_candidates`에 넣는다. 캐시에서 확인한 필수 관계는 추가 확인을 기다리고 독립 저장소는 진행할 수 있다. 영구 관계 제안에는 `relation-candidate`의 프로젝트·커밋·문서 근거를 포함해 기존 중앙 지식 승인과 PR 절차를 따른다.
+
+각 변경 프로젝트의 `assignments`에 `lead`, `host`, `scope`, `criteria`를 넣고, 사용자에게 변경·조사 범위와 작업 순서 및 근거를 보여 준다. 확인 후 같은 요청에 `expect_plan`으로 출력의 `plan_sha256`을 넣어 `approve`한다. `handoff` 요청에는 `project_id`와 원문을 보존할 `request_file`을 추가한다. 받은 입력과 발견을 리드에게 인계하고 반환된 argv로 기존 `lead` 미리보기와 적용 절차를 진행한다. 각 프로젝트가 같은 작업 ID로 자기 기준 SHA에서 `feature/<feature_id>`를 사용한다. 승인된 게시 범위는 기존 `lead` 미리보기에서도 확인한다.
+
+조사에 필요한 추적 파일은 `inspect`에 `project_id`와 `files` 배열을 전달해 읽는다. 기존 checkout 또는 관리 사본의 커밋을 우선 읽는다. 사본이 없으면 코드 checkout 없이 임시 bare clone에서 읽고 경로·소스 SHA·삭제 결과를 기록한다. `finding`에 발신 프로젝트, `recipient`, `body`, `evidence_ref`를 넣는다. 코디네이터는 `handoff`의 발견 ID와 근거를 지정 리드에 전달하고, 수신 리드는 `acknowledge`에서 자기 `project_id`와 `finding_id`로 확인한다. 각 리드의 `ready`는 실제 `source_sha`, 완료한 발행 준비 기록과 수신한 발견의 확인 여부를 대조한다. 후행 `handoff`는 선행 프로젝트가 준비될 때 열리고 필요한 버전의 근거를 전달한다. `coordination-status`로 처음 승인한 계획과 근거를 다시 읽는다.
+
+제품 조합을 `register`할 때 소유 프로젝트와 별개로 구성원 목표, 변경 대상 ref·SHA, [선행, 후행] 쌍을 기록한다. `dependency_inputs`에는 각 실제 입력의 `producer`, `consumer`, `source_sha` 및 절대 `load_path`를 넣는다. 패키지 또는 빌드 산출물은 `artifact_id`와 `artifact_sha256`으로도 고정할 수 있다. 프로젝트 절차에 따라 해당 버전을 연결한 후 `verify_command`를 실행한다. 검사기는 실제 경로·출처 SHA·산출물 해시를 읽고 JSON 표준 출력의 `dependency_observations` 배열에 기록한다. 종료 코드가 0이어도 관측이 예상과 다르면 후속 반영이 보류된다.
+
+병합 후 기존 검사를 재사용하려면 입력의 `reuse`에 실제 병합 방법(`merge` 또는 `fast-forward`), `sha_independent: true`, 환경 식별자 `environment`, 확인 가능한 외부 입력 해시 맵 `external_inputs`, `probe_argv`를 계약으로 적는다. 실제 사용 산출물의 SHA256도 필요하다. 원래 검사는 환경과 외부 입력을 보고하고, 병합 후 프로브는 실제 사용 입력·환경·외부 입력과 `verify_command`를 보고한다. 병합의 부모·소스 트리·실제 산출물·argv·환경·외부 입력이 기록과 일치해야 기존 검사를 재사용한다. SHA 의존 검사와 필수 SHA CI는 실제 병합본에서 검사한다. 보류 시 프로젝트 절차대로 실제 병합본의 입력을 연결한 뒤 기존 조합 검사를 `verify`의 `post_merge: true`, `project_id`로 재실행하고 `merge`를 재개한다. 승인한 대상·소스 ref·범위가 바뀌면 영향받는 변경을 다시 확인한다.
+
+동일 호스트의 슬롯 상한은 `JAL_GOAL_HOST_SLOTS`, 프로젝트별 제한은 `JAL_GOAL_PROJECT_SLOTS`로 지정할 수 있다. Orca의 명시 상한은 호스트 전체 활성 워커를 조회하고 호스트의 시작 승인도 따른다. 외부 어댑터는 호스트 전체의 `total_slots` 또는 `available_slots`를 보고해 공유 예약에 참여한다. 같은 JalHarness 홈을 쓰는 리드의 시작 예약은 해당 호스트 별로 직렬화하고, 응답 불확실 시 동일 실행 키를 재조회한다.
+
 일반 기능은 구현과 기능 검증을 한 워커에 배정한다. 등록된 코디네이터와 목표의 리드는 재개 전후 같은 역할을 유지한다. 독립 인수 판단이나 보호 테스트가 필요할 때 해당 워커를 추가한다.
+
+검증한 등록 작업을 기본 브랜치에 반영해 달라는 요청은 `jal-harness-archive` 절차로 넘긴다. 신규 등록의 첫 아카이빙 요청은 인수 완료 여부를 확인하고 최종 확인을 연다. 실제 호스트 사용자 응답을 확보한 뒤 그 범위의 통합 담당 리드와 후속 단계로 진행한다.
 
 보류된 목표의 리드는 `goal-workflow.py <project> goal.decide`에 `goal_id`, `actor`, `lead_generation`, `operation_id`, `decision_id`, `body`, `evidence_ref`를 담은 JSON을 표준 입력으로 보낸다. 결정 후 원래 요청과 같은 목표 ID로 goal.run을 재개한다.

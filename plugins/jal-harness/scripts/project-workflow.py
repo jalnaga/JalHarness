@@ -1215,6 +1215,8 @@ def parse_args():
     task_status = sub.add_parser("task-status", help="공유 작업 소유권 읽기 전용 조회")
     task_status.add_argument("target")
     task_status.add_argument("--json", action="store_true")
+    active_work = sub.add_parser("active-work", help="기준 checkout의 작업 안내를 미리 보고 재생성")
+    active_work.add_argument("target")
     roles = ("accept", "integrate", "verify", "publish")
     assign = sub.add_parser("task-assign", help="코디네이터가 독립 작업 세션을 역할에 배정")
     assign.add_argument("target")
@@ -1240,6 +1242,22 @@ def parse_args():
     archive.add_argument("--knowledge-decision", choices=("once", "persist", "defer"),
                          help="제품 게시 후 대기 중인 정확한 후보를 이번만 공유하거나 경로를 지속 승인하거나 보류")
     archive.add_argument("--retain-resources", action="store_true", help="호스트 관리 도구에서 안전한 이동·종료 후 정리하도록 자원 보존")
+    final = sub.add_parser("final-approval", help="등록 작업의 최종 반영 범위 준비 및 호스트 사용자 응답 확인")
+    final.add_argument("target")
+    final.add_argument("--task", required=True)
+    final.add_argument("--actor", required=True)
+    final.add_argument("--knowledge-decision", choices=("once", "persist", "defer"))
+    final.add_argument("--persist-candidate-path", action="append", default=[])
+    final.add_argument("--persist-evidence-path", action="append", default=[])
+    final.add_argument("--candidate", action="append")
+    final.add_argument("--retain-resources", action="store_true")
+    final.add_argument("--reopen", action="store_true", help="보류·거절한 범위의 사용자 확인을 다시 준비")
+    transfer = sub.add_parser("task-lead-transfer", help="종료가 확인된 통합 담당 리드의 역할 인계")
+    transfer.add_argument("target")
+    transfer.add_argument("--task", required=True)
+    transfer.add_argument("--actor", required=True)
+    transfer.add_argument("--expected-generation", type=int, required=True)
+    transfer.add_argument("--successor", required=True)
     batch = sub.add_parser("archive-batch", help="여러 인수 작업의 누적 통합·게시 복구·정리")
     batch.add_argument("target")
     batch.add_argument("--task", required=True, action="append")
@@ -1309,7 +1327,7 @@ def parse_args():
     resolve = sub.add_parser("resolve", help="프로젝트의 현재 지침 위치를 확인")
     resolve.add_argument("project")
     resolve.add_argument("--no-clone", action="store_true", help="원격 중앙 캐시가 없어도 clone하지 않음")
-    for command in (init, link, refresh, collect, policy, submit, migrate, source_migrate, index, checkout, sync, ownership, task_start, resource, task_release, assign, archive, batch, cleanup):
+    for command in (init, link, refresh, collect, policy, submit, migrate, source_migrate, index, checkout, sync, ownership, task_start, resource, task_release, assign, archive, batch, cleanup, active_work):
         command.add_argument("--apply", action="store_true")
         command.add_argument("--expect-plan")
     for command in (init, link):
@@ -1364,7 +1382,9 @@ def main():
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module.run(args, RESOLVER.git_common_dir(args.project))
-        if args.command in ("ownership-migrate", "task-start", "task-assign", "task-resource", "task-release", "task-status", "archive", "archive-batch", "knowledge-cleanup"):
+        if args.command in ("ownership-migrate", "task-start", "task-assign", "task-resource", "task-release",
+                            "task-status", "active-work", "archive", "final-approval", "task-lead-transfer",
+                            "archive-batch", "knowledge-cleanup"):
             module_name = "central_cleanup" if args.command == "knowledge-cleanup" else "task_workflow"
             spec = importlib.util.spec_from_file_location("jal_harness_" + module_name, PLUGIN_ROOT / "scripts" / (module_name + ".py"))
             module = importlib.util.module_from_spec(spec)

@@ -10,6 +10,29 @@ from .changes import git
 from .plan import GoalError
 
 
+def verification_job(checkout, repository, head, job_id, expected):
+    from .delivery import remote_identity
+    if remote_identity(checkout, True) != repository:
+        raise GoalError("wrong_repository")
+    executable = shutil.which("gh.exe" if os.name == "nt" else "gh")
+    if not executable:
+        raise GoalError("github_cli_missing")
+    endpoint = f"repos/{repository}/check-runs/{job_id}"
+    output = subprocess.run([executable, "api", "--hostname", "github.com", endpoint], cwd=checkout,
+                            capture_output=True, timeout=30, check=False)
+    if output.returncode:
+        raise GoalError("github_job_unconfirmed")
+    job = json.loads(output.stdout)
+    if (job.get("id") != job_id or job.get("head_sha") != head or job.get("name") != expected["name"] or
+            (job.get("app") or {}).get("id") != expected["app_id"] or job.get("status") != "completed" or
+            not job.get("completed_at") or not job.get("conclusion")):
+        raise GoalError("github_job_mismatch")
+    evidence = "https://api.github.com/" + endpoint
+    return dict(source="github_ci", status="completed", conclusion=job["conclusion"], job_id=job_id,
+                executor="github-app:" + str(expected["app_id"]), finished_at=job["completed_at"],
+                job=job["name"], evidence_ref=evidence)
+
+
 def observe(checkout, req):
     try:
         if req["host"] not in ("github", "github.com"):

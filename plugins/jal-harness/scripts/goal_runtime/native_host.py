@@ -15,6 +15,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from goal_runtime import changes, codex_host, orca_host, review_units, store, workers
+from goal_runtime.plan import verification_argv
 from goal_runtime.host import attempt_lock
 
 
@@ -27,6 +28,32 @@ def native_directory(checkout, key):
     if directory.resolve() != directory:
         raise ValueError("storage_path_redirected")
     return directory
+
+
+def supervisor_stopped(pid):
+    if type(pid) is not int or not 0 < pid < 2**31:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.restype = wintypes.HANDLE
+        handle = api.OpenProcess(0x00100000, False, pid)
+        if handle is None:
+            # 없는 PID만 종료로 인정하고 접근 거부는 보류한다.
+            return ctypes.get_last_error() == 87
+        try:
+            return api.WaitForSingleObject(wintypes.HANDLE(handle), 0) == 0
+        finally:
+            api.CloseHandle(wintypes.HANDLE(handle))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
 
 
 def completed_blocker(checkout, family, delivery, attempt):
@@ -134,7 +161,30 @@ EDIT_SCHEMA = {
 }
 
 
-def command(family, executable, editing, selected, *, reporting=False):
+def exact_object(required, **optional):
+    return dict(type="object", properties={**required, **optional}, required=list(required), additionalProperties=False)
+
+
+CHECK_SCHEMA = exact_object(
+    dict(criterion_id=STRING, method=STRING),
+    argv=dict(type="array", minItems=1, items=dict(type="string")),
+    github=exact_object(dict(name=STRING, app_id=dict(type="integer", minimum=1))),
+)
+CHECK_SCHEMA["anyOf"] = [{"required": ["argv"]}, {"required": ["github"]}]
+PLAN_SCHEMA = exact_object(
+    dict(tasks=dict(type="array", minItems=1, items=exact_object(
+        dict(task_id=STRING, name=STRING, scope=STRINGS, priority=dict(type="integer"),
+             status=dict(enum=["planned", "cancelled"]), role=dict(enum=["research", "tester", "implement", "accept"]),
+             complexity=dict(enum=["low", "medium", "high"]), deliverable=STRING, verification=STRING,
+             pr_unit=dict(type=["string", "null"])),
+        workspace=dict(enum=["shared", "separate"]), model=STRING, effort=STRING,
+        project_checks=dict(type="array", minItems=1, items=CHECK_SCHEMA),
+    )), dependencies=dict(type="array", items=exact_object(dict(predecessor=STRING, successor=STRING), required_ref=STRING))),
+    finding_routes=dict(type="array", items=exact_object(dict(sender=STRING, recipient=STRING))),
+)
+
+
+def command(family, executable, editing, selected, *, reporting=False, plan_schema=False):
     if family == "codex":
         argv = [executable, "exec", "--json", "--sandbox", "workspace-write" if editing else "read-only"]
         if selected.get("effort"):
@@ -142,7 +192,9 @@ def command(family, executable, editing, selected, *, reporting=False):
     else:
         argv = [executable, "-p", "--output-format", "json", "--permission-mode", "dontAsk",
                 "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"]
-        if reporting or editing:
+        if plan_schema:
+            argv += ["--json-schema", json.dumps(PLAN_SCHEMA)]
+        elif reporting or editing:
             argv += ["--json-schema", json.dumps(EDIT_SCHEMA)]
         if selected.get("effort"):
             argv += ["--effort", selected["effort"]]
@@ -192,8 +244,14 @@ def decode(family, data):
     return session, body
 
 
-def stage_files(workspace, files, scope):
+def stage_files(workspace, files, scope, git=None):
     # Git 인덱스만 갱신하여 링크를 경유한 파일 쓰기를 차단한다.
+    if git is None:
+        def git(*args, data=None):
+            if data is None:
+                return changes.git(workspace, *args)
+            return subprocess.run(["git", *args], input=data, cwd=workspace,
+                                  capture_output=True, check=True).stdout
     if not isinstance(files, dict) or not files:
         raise ValueError("missing_files")
     for path, content in files.items():
@@ -201,7 +259,7 @@ def stage_files(workspace, files, scope):
         if (not parts or "\\" in path or any(p.lower() == ".git" for p in parts)
                 or not workers.within([path], scope)):
             raise ValueError("out_of_scope")
-        indexed = changes.git(workspace, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", path)
+        indexed = git("--literal-pathspecs", "ls-files", "--stage", "-z", "--", path)
         mode = indexed.split(b" ", 1)[0].decode() if indexed else "100644"
         if mode not in ("100644", "100755"):
             raise ValueError("unsupported_file_mode")
@@ -210,18 +268,45 @@ def stage_files(workspace, files, scope):
             if set(content) != {"replacements"} or not isinstance(edits, list) or not edits or not indexed:
                 raise ValueError("invalid_replacements")
             original = indexed.split(None, 2)[1].decode()
-            content = changes.git(workspace, "cat-file", "blob", original).decode("utf8")
+            content = git("cat-file", "blob", original).decode("utf8")
             for edit in edits:
                 if (not isinstance(edit, dict) or set(edit) != {"old", "new"} or not isinstance(edit["old"], str)
                         or not edit["old"] or not isinstance(edit["new"], str) or content.count(edit["old"]) != 1):
                     raise ValueError("ambiguous_replacement")
                 content = content.replace(edit["old"], edit["new"], 1)
         if content is None:
-            changes.git(workspace, "update-index", "--force-remove", "--", path)
+            git("update-index", "--force-remove", "--", path)
         else:
-            blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], input=content.encode("utf8"),
-                                  cwd=workspace, capture_output=True, check=True).stdout.decode().strip()
-            changes.git(workspace, "update-index", "--add", "--cacheinfo", mode, blob, path)
+            blob = git("hash-object", "-w", "--stdin", data=content.encode("utf8")).decode().strip()
+            git("update-index", "--add", "--cacheinfo", mode, blob, path)
+
+
+def apply_scoped_files(workspace, files, assignment):
+    head = changes.git(workspace, "rev-parse", "HEAD").decode().strip()
+    if not files or not workers.within(files, assignment["scope"]):
+        raise ValueError("out_of_scope")
+    if changes.git(workspace, "--literal-pathspecs", "status", "--porcelain=v1", "-z", "--", *files):
+        raise ValueError("scoped_checkout_changed")
+    # Claude의 텍스트 제안을 별도 인덱스에서 구성해 옆 워커의 스테이징을 보존한다.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(changes.git_env(workspace), GIT_INDEX_FILE=str(Path(tmp) / "index"))
+
+        def index(*args, data=None):
+            return subprocess.run(["git", "--no-replace-objects", *args], cwd=workspace, env=env,
+                                  input=data, check=True, capture_output=True).stdout
+
+        index("read-tree", head)
+        stage_files(workspace, files, assignment["scope"], git=index)
+        tree = index("write-tree").decode().strip()
+        # 복원에는 트리만 필요하다. 작업 브랜치와 실제 인덱스는 이동하지 않는다.
+        changed = changes.git(workspace, "diff", "--no-renames", "--name-only", "-z", head, tree)
+        paths = [p.decode("utf-8") for p in changed.split(b"\0") if p]
+        if not paths:
+            raise ValueError("missing_files")
+        for path in paths:
+            if not (workspace / path).parent.resolve().is_relative_to(workspace):
+                raise ValueError("out_of_scope")
+        changes.git(workspace, "--literal-pathspecs", "restore", "--source=" + tree, "--worktree", "--", *paths)
 
 
 def scoped_patch(workspace, base, scope):
@@ -277,10 +362,11 @@ def execute(directory, executable):
     editing = bool(assignment.get("scope")) and not planning
     workspace = checkout
     direct = assignment.get("delivery_worktree")
+    single_repo = bool(assignment.get("single_repo"))
     if direct and (workspace.resolve() != Path(direct).resolve() or
                    changes.git(checkout, "branch", "--show-current").decode().strip() != assignment["delivery_branch"]):
         raise ValueError("delivery_checkout_mismatch")
-    if editing and direct and changes.git(checkout, "status", "--porcelain"):
+    if editing and direct and not single_repo and changes.git(checkout, "status", "--porcelain"):
         if family != "codex" or not preserved_checkout(checkout, assignment["base_sha"], assignment["scope"],
                                                         assignment.get("inputs", {})):
             raise ValueError("dirty_delivery_checkout")
@@ -328,13 +414,17 @@ def execute(directory, executable):
                                env=changes.git_env(workspace), input=patch, check=True, capture_output=True)
     instruction = orca_host.plan_prompt(assignment) if planning else "\n".join(line for line in orca_host.WORK.splitlines()
                     if "Orca" not in line and "result_sha" not in line)
-    instruction += (
+    if single_repo and direct and not planning:
+        guide = orca_host.assignment_guide(workspace, directory, assignment, create=True)
+        instruction = orca_host.assignment_instruction(guide) + instruction
+    if not single_repo:
+        instruction += (
         "\nThe host verifies edits independently against the committed Git blobs. Plan exact UTF-8 "
         "file requirements as a text comparison with the expected full contents. CRLF and LF are equivalent; preserve "
         "all other characters including the requested final newline. Never promise shell output as evidence "
         "unless the user requests it. Preserve every explicitly requested test or command. An arbitrary "
         "command requires the Codex read-only verification sandbox. When unavailable report the limitation.")
-    if not shutil.which("codex"):
+    if not single_repo and not shutil.which("codex"):
         instruction += "\nThis host has built-in text verification only. A requested shell check will be blocked."
     if family == "claude":
         instruction += (
@@ -356,7 +446,11 @@ def execute(directory, executable):
         instruction += ("\nReview previous_proposed_files against inputs.lead_decisions. Return the paths to retain "
                         "in reuse_proposed_files. Return new or modified proposals in files.")
     if direct:
-        instruction += "\n작업 루트 .jal-harness-task.md를 먼저 열고 배정 JSON의 역할·경로·브랜치·범위를 대조하세요."
+        if single_repo:
+            instruction += ("\n배정 JSON의 목표 ID·역할·경로·브랜치·범위를 작업 루트와 대조하세요. 기존 배정의 워커입니다. "
+                            "공유 인덱스에 추가하거나 커밋하지 마세요. 담당 범위의 편집과 필요한 검사 요청만 제출하세요.")
+        else:
+            instruction += "\n작업 루트 .jal-harness-task.md를 먼저 열고 배정 JSON의 역할·경로·브랜치·범위를 대조하세요."
     if verified_text:
         assignment = dict(assignment, delivery_text_checks=verified_text)
         instruction += (
@@ -366,9 +460,10 @@ def execute(directory, executable):
             "Independently assess the receipt and the remaining acceptance criteria.")
     prompt = instruction + "\nReturn only a JSON object.\n" + json.dumps(assignment, ensure_ascii=False)
     stdout = directory / "stdout.log"
-    with (delivery_guide(checkout, assignment, directory) if direct else nullcontext(),
+    with (delivery_guide(checkout, assignment, directory) if direct and not single_repo else nullcontext(),
           stdout.open("wb") as out, (directory / "stderr.log").open("wb") as err):
-        run = subprocess.run(command(family, executable, editing, assignment.get("requested", {}), reporting=not planning),
+        run = subprocess.run(command(family, executable, editing, assignment.get("requested", {}),
+                                     reporting=not planning, plan_schema=planning and single_repo),
                              input=prompt.encode(), cwd=workspace, stdout=out, stderr=err,
                              timeout=600 if planning else 3600)
     if run.returncode:
@@ -377,7 +472,8 @@ def execute(directory, executable):
     save(directory / "session.json", session)
     if planning:
         plan = {k: body[k] for k in ("tasks", "dependencies", "finding_routes") if k in body}
-        return dict(plan, session_id=session)
+        return dict(plan, session_id=session, verification_plan_version=assignment.get("verification_plan_version"),
+                    receipt_dir=str(directory))
     fields = ("outcome", "output", "evidence_ref", "findings", "applied_notes", "ignored_notes",
               "conflicts", "verification", "risks")
     result = {k: body[k] for k in fields if k in body}
@@ -404,12 +500,21 @@ def execute(directory, executable):
         raise ValueError("invalid_worker_report")
     if editing and body["outcome"] == "completed" and not body.get("conflicts"):
         verification = body.get("verification")
-        argv = verification.get("command") if isinstance(verification, dict) else None
-        if not isinstance(argv, list) or not argv or not argv[0] or not all(isinstance(v, str) for v in argv):
+        argv = verification_argv(verification.get("command")) if isinstance(verification, dict) else None
+        if argv is None and not single_repo:
             raise ValueError("missing_verification_command")
-        if family == "claude":
+        if "verification_argv" in assignment and argv != assignment["verification_argv"]:
+            raise ValueError("verification_command_mismatch")
+        if family == "claude" and single_repo:
+            apply_scoped_files(workspace, selected_files(body, proposals), assignment)
+        elif family == "claude":
             stage_files(workspace, selected_files(body, proposals), assignment["scope"])
-        if direct:
+        if single_repo:
+            result.update(worktree=str(workspace), branch=assignment["delivery_branch"], scoped_edit=True)
+            if assignment.get("workspace") == "separate":
+                from .project_review import commit_direct
+                result["result_sha"] = commit_direct(workspace, dict(assignment, context=assignment))
+        elif direct:
             if (changes.git(checkout, "branch", "--show-current").decode().strip() != assignment["delivery_branch"] or
                     changes.git(checkout, "rev-parse", "HEAD").decode().strip() != assignment["base_sha"]):
                 raise ValueError("delivery_head_changed")
@@ -430,8 +535,9 @@ def execute(directory, executable):
             result.update(worktree=str(workspace), branch=assignment["delivery_branch"])
         else:
             result["result_sha"] = codex_host.finish_edit(directory, assignment, staged=family == "claude")
-        result["verification"] = review_units.verify(checkout, result["result_sha"], [argv],
-                                                   owner=assignment["goal_id"] if direct else None)[0]
+        # 결과를 먼저 저장하고 리드가 동일 커밋에서 별도로 검토한다.
+        if argv is not None:
+            result["verification"] = dict(command=argv, pending=True)
     return dict(result, status="completed", session_id=session, receipt_dir=str(directory))
 
 
@@ -459,8 +565,12 @@ def call(checkout, packet, family):
     planning = action == "plan"
     assignment = packet if planning else packet["assignment"]
     key = [family, "plan", packet["goal_id"]] if planning else [family, "worker", packet["launch_key"]]
-    if planning and packet.get("delivery_plan"):
+    if planning and packet.get("single_repo"):
+        key.extend(("project-checks-v2", packet.get("plan_generation", 0), packet.get("plan_attempt", 1)))
+    elif planning and packet.get("delivery_plan"):
         key.extend(("delivery-v2", packet["plan_attempt"]))
+    elif planning and packet.get("plan_attempt") == 2:
+        key.append("verification-plan-retry")
     directory = native_directory(checkout, key)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     intent = directory / "intent.json"
@@ -468,6 +578,10 @@ def call(checkout, packet, family):
     process_file = directory / "process.json"
     if any(path.resolve() != path for path in (intent, receipt, process_file)):
         raise ValueError("storage_path_redirected")
+    if not planning and assignment.get("single_repo") and assignment.get("delivery_worktree"):
+        guide = directory / ".jal-harness-task.md"
+        if not intent.exists() or guide.exists() or assignment.get("assignment_guide_version"):
+            orca_host.assignment_guide(checkout, directory, assignment, create=not intent.exists())
     if not intent.exists():
         save(intent, dict(family=family, planning=planning, assignment=assignment))
     if not receipt.exists() and not process_file.exists():
