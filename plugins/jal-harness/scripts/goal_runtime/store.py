@@ -446,12 +446,15 @@ def launch(path, checkout, operation, req):
                     raise GoalError("delivery_checkout_mismatch")
                 packet["assignment"].update(delivery_worktree=delivery["worktree"], delivery_branch=delivery["feature_branch"],
                                             project_id=delivery["project"], lead_id=delivery["lead"])
+                if action == "start" and family in ("orca", "claude", "codex"):
+                    a["assignment_guide_version"] = 2
+                if a.get("assignment_guide_version"):
+                    packet["assignment"]["assignment_guide_version"] = a["assignment_guide_version"]
+                if a.get("assignment_guide_version") == 2:
+                    packet["assignment"].update(mode=delivery.get("mode", "autonomous"),
+                                                checkpoints=delivery.get("checkpoints", []))
                 if state.get("single_repo"):
                     packet["assignment"]["single_repo"] = True
-                    if action == "start" and family in ("orca", "claude", "codex"):
-                        a["assignment_guide_version"] = 1
-                    if a.get("assignment_guide_version"):
-                        packet["assignment"]["assignment_guide_version"] = a["assignment_guide_version"]
                     if action == "start" and family == "orca":
                         a["question_session"] = os.environ.get("ORCA_AGENT_SESSION_ID") or os.environ.get("ORCA_TERMINAL_HANDLE")
                     packet["assignment"]["question_session"] = a.get("question_session")

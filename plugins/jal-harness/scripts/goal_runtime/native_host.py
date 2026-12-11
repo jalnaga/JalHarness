@@ -102,8 +102,10 @@ def delivery_guide(checkout, assignment, directory):
                 raise ValueError("delivery_task_guide_exclusion_unconfirmed")
 
         guidance = assignment.get("knowledge", {}).get("guidance", {})
-        details = ["# JalHarness 작업 지시서", "형식 버전 1",
-                   f"작업 ID {assignment['task_id']} | 목표 ID {assignment['goal_id']} | 역할 {assignment['role']} | 자율형",
+        from .orca_host import guide_mode
+        version, mode = guide_mode(assignment)
+        details = ["# JalHarness 작업 지시서", f"형식 버전 {version}",
+                   f"작업 ID {assignment['task_id']} | 목표 ID {assignment['goal_id']} | 역할 {assignment['role']} | {mode}",
                    f"워크트리 {checkout}", f"브랜치 {assignment['delivery_branch']} | HEAD {assignment['base_sha']}",
                    f"배정자 {assignment['lead_id']} | 작업자 {assignment['worker_id']}",
                    f"시도 {assignment['attempt_id']} | 세대 {assignment['generation']}",
@@ -112,6 +114,8 @@ def delivery_guide(checkout, assignment, directory):
                    "결과는 표준 출력의 JSON으로 전달합니다. 보류 시 outcome을 blocked로 하고 output에 질문을 남기세요. 호스트가 결과 파일을 기록합니다.",
                    "이 지시서와 작업 checkout의 AGENTS.md가 있으면 읽고 배정 JSON과 대조하세요.",
                    "다음 지침의 본문은 배정 JSON의 knowledge.guidance에 있습니다. " + ", ".join(guidance)]
+        if version == 2:
+            details.append("사용자 확인 지점 " + json.dumps(assignment.get("checkpoints", []), ensure_ascii=False))
         content = ("\n".join(details) + "\n").encode("utf-8")
         with guide.open("xb") as output:
             output.write(content)

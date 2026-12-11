@@ -34,6 +34,8 @@ python -B <plugin-root>/scripts/goal-workflow.py <project-git-root> goal.run
 1. 기준 checkout, 등록된 통합 리드 세션, 편집 범위, 의존성과 프로젝트의 검사 절차를 확인한다. 다른 작업의 소유권과 범위를 대조한다. 신규 작업은 Git ref로 유효한 slug를 정하고 `feature/<slug>`로 계획한다. 충돌하면 전체 작업에 사용할 새 공통 브랜치를 사용자와 결정한다. 등록된 브랜치는 저장한 이름으로 재개한다. 로컬 작업이 기본이며 원격 초안 PR 게시를 사용자가 선택한 경우 대상 저장소·remote·브랜치를 함께 확인한다.
 2. 사용자에게 범위와 계획을 확인받고 리드가 내부 호출을 구성한다. 사용자는 작업 ID나 JSON을 작성할 필요가 없다. `goal.run`에 `goal_id`, `actor`, `request`, `delivery`를 보낸다. `actor`는 확인한 통합 리드 ID다. `delivery`는 `repository`(origin이 없으면 프로젝트 ID), `scope`, `publish_product`와 `workflow: "single-repo"`를 포함한다. 브랜치 이름을 따로 승인받았으면 `branch`를 전달한다. `plan_only: true`로 등록된 작업에서 계획만 확인하고, 편집 배정을 시작할 때 같은 요청에서 이 필드를 뺀다. 기존 `delivery.status`에서 등록된 입력을 복구할 수 있다.
 
+   기본 모드는 `autonomous`다. 사용자가 개입형을 요청하면 `delivery.mode: "interactive"`와 `delivery.checkpoints`에 합의한 수동 검사 ID를 전달한다. 등록 뒤에는 저장된 모드와 확인 지점으로 재개한다. `waiting_user`에서 검사 실행 ID와 소스 SHA를 표시하고, 실제 사용자 판정이 관측되면 `check.report`로 등록한다. 이후 같은 목표에서 실행을 이어간다.
+
    ```json
    {"goal_id":"<task-id>","actor":"<등록된 리드 ID>","request":"<사용자 요청 원문>","delivery":{"repository":"<저장소 ID>","scope":["src"],"publish_product":false,"workflow":"single-repo"},"plan_only":true}
    ```

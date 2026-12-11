@@ -370,7 +370,7 @@ def registered_work(checkout, listing, tasks):
         item["assignment"] = dict(status="review_required" if conflicts else "matched",
                                   recorded_ref=ref, observed_ref=observed.get("branch"),
                                   head_sha=None if tip.returncode else tip.stdout.decode().strip(),
-                                  conflicts=conflicts)
+                                  conflicts=conflicts, editing_released=bool(task.get("editing_released")))
         stage = archive_progress(task, item, checkout)
         item["archive"] = stage
         if stage:
@@ -409,9 +409,26 @@ def archive_progress(task, item, checkout):
     pending = [{key: item[key] for key in ("candidate_path", "candidate_sha256")}
                for item in knowledge.get("candidates", [])
                if item["candidate_path"] not in knowledge.get("submitted", {})]
+    handoff = record.get("handoff")
+    candidate_status = []
+    if handoff:
+        from .archive_handoff import candidates
+        for candidate in candidates(handoff).values():
+            entry = {key: candidate["item"][key] for key in ("candidate_path", "candidate_sha256", "note_id", "version")}
+            entry.update({key: candidate[key] for key in ("status", "bundle_id", "pr") if key in candidate})
+            candidate_status.append(entry)
+            if candidate["status"] in ("preserved", "received", "deferred"):
+                pending.append(entry)
+        if any(candidate["status"] == "received" for candidate in candidate_status):
+            action, role = "submission-bundle", None
+        elif handoff["status"] == "submitted":
+            action, role = "cleanup", "publish"
     return {k: record[k] for k in ("state", "source", "integrated", "verified_head", "product_status")
             if k in record} | dict(last_error=reason, git_observation=observation,
-                knowledge_status=knowledge.get("status"),
+                knowledge_status=handoff["status"] if handoff else knowledge.get("status"),
+                handoff={key: handoff[key] for key in ("bundle_id", "coordinator", "status", "pr") if key in handoff}
+                if handoff else None,
+                candidates=candidate_status,
                 pending_candidates=pending if state == "submission_pending" else [],
                 knowledge_decision=(knowledge.get("decision") or {}).get("choice"),
                 next=dict(action=action, reason=reason, owner=task.get("workers", {}).get(role) or task["coordinator"]))

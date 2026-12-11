@@ -57,7 +57,7 @@ Version 0.6.10 adds the jal-harness-dashboard skill to open existing goals and r
 
 Version 0.6.11 updates project and central guidance for fixed leads and coordinators, optional specialist workers, and grouped integration verification. Preview the managed update from 0.6.10 before applying it.
 
-Version 0.6.12 adds local reviews, lead verification, host-confirmed final approval, and shared progress views. Preview the managed update from 0.6.11 and resume previously approved work from its recorded stage.
+Version 0.6.13 records interactive checkpoints, carries independent acceptance into final approval, and submits handed-off notes in a shared central PR. Preview the managed update from 0.6.12 and resume existing approvals, worker attempts, and single-candidate PRs from their recorded stage.
 
 ## 기존 작업 상태 이전
 

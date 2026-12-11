@@ -9,9 +9,9 @@ description: Archive a registered JalHarness project task when the user explicit
 
 ## 신규 작업의 최종 확인
 
-1. 인수 역할의 실제 검사와 UAT 판정을 기록한다. `--uat passed`는 실제 통과 근거가 있을 때, `--uat not-required`는 UAT가 요구되지 않을 때 지정한다.
-2. 코디네이터가 `final-approval <base> --task <id> --actor <session>`을 실행한다. 후보나 호스트 정리 옵션이 있으면 `--candidate`와 `--retain-resources`를 사용한다. 승인 밖 자료는 화면에 표시한 `--knowledge-decision once|persist|defer` 중 사용자가 정한 선택으로 확인을 준비한다. `persist`에는 선택한 `--persist-candidate-path` 및 `--persist-evidence-path`를 반복 지정한다.
-3. 확인 ID, 저장소, 대상 ref·SHA, 병합 방법·순서, push, 후보·참조 해시와 정리 자원을 한 번에 보여 준다. 실제 사용자 응답이 확인될 때까지 같은 명령으로 관측한다. `awaiting_user` 상태에서 해시나 대화의 요약을 승인으로 전달하지 않는다. 보류 또는 거절한 동일 범위는 사용자가 다시 확인을 요청한 경우 `--reopen`으로 연다.
+1. 인수 역할의 실제 검사와 UAT 판정을 기록한다. 필수 수동 검사의 통과 실행은 `--uat-run <run_id>`로 지정한다. 필수 UAT가 없으면 `--uat not-required`를 사용한다. 게시할 산출물은 `--artifact <상대 경로>`로 해시를 인수 범위에 고정한다.
+2. 코디네이터가 `final-approval <base> --task <id> --actor <session>`을 실행한다. 수동 outbox 후보나 호스트 정리 옵션이 있으면 `--candidate`와 `--retain-resources`를 사용한다. 승인 밖 자료는 화면에 표시한 `--knowledge-decision once|persist|defer` 중 사용자가 정한 선택으로 확인을 준비한다. 지속 공유에 포함할 확정 노트 종류는 `--persist-note-candidates`, 수동 후보와 근거 디렉터리는 `--persist-candidate-path` 및 `--persist-evidence-path`로 지정한다.
+3. 확인 ID, 저장소, 대상 ref·SHA, 병합 방법·순서, push, 후보·참조 해시와 정리 자원을 한 번에 보여 준다. `approval_host_unconfigured`와 `approval_host_failed`는 같은 요청을 보존한다. 연결을 복구하면 같은 명령으로 `awaiting_user`와 사용자 응답을 조회한다. 보류 또는 거절한 동일 범위는 사용자가 다시 확인을 요청한 경우 `--reopen`으로 연다.
 4. 등록된 통합 담당 리드가 확인된 범위의 integrate를 실행한다. 호스트에 같은 리드 세션을 먼저 조회한다. 종료·편집 중단과 재개 불가가 확인되면 코디네이터가 `task-lead-transfer <base> --task <id> --actor <session> --expected-generation <n> --successor <session>`으로 통합 역할을 넘긴다. 성공한 accept의 검증 조건과 승인 범위가 그대로면 인수·확인을 반복하지 않는다.
 5. 실제 통합 SHA 검증 뒤 publish를 실행한다. 단계별 미리보기와 적용에 기존 범위의 `--candidate`와 `--retain-resources`를 일치시킨다. `submission_pending`에서 자료 범위가 달라졌으면 제품 SHA를 유지하고 `final-approval`로 미완료 범위만 확인한다. 원격 작업 브랜치는 보존한다.
 
@@ -19,7 +19,15 @@ description: Archive a registered JalHarness project task when the user explicit
 
 ## 지식과 근거 보존
 
+신규 goal 전달의 지식 후보는 리드가 `delivery.complete`로 확정한 노트 ID·버전과 명시한 근거다. 여러 후보는 같은 목표에서 서로 다른 `candidate_key`로 확정한다. 같은 키는 그 후보의 후속 판본을 가리킨다. 키 생략 시 기본 후보를 사용한다. 제품 게시·통합 검증을 확인한 후 `publish`가 보존 자료와 공유 결정을 기록한다. 다른 묶음 코디네이터가 인수할 경우 `final-approval --bundle-coordinator <session>`에 지정한다.
+
+묶음 코디네이터는 `submission-bundle <central> <draft|receive|finalize|submit|status> --request <UTF-8 JSON 파일> --json`을 사용한다. `draft`에는 `actor`, `receive`에는 `actor`, `bundle_id`, 프로젝트 기준 `project`, `task_id`, `note_id`, `version`을 전달한다. 프로젝트의 보존과 인수를 확인하면 해당 작업은 제출 대기로 남고 편집 범위를 해제한다.
+
+`finalize`의 `members`에 공유할 프로젝트·작업·노트·버전만 넣고 반환한 manifest와 예상 변경 경로를 검토한다. 중앙 브랜치 게시 전에는 동일한 ID로 후보를 추가 인수하거나 제출 목록을 줄여 새 계획을 확정할 수 있다. 목록이나 중앙 기본 SHA가 바뀌면 새 변경 범위를 확인한다. `submit`에는 `actor`, `bundle_id`, 승인한 최신 `expect_plan`을 전달한다. 오류가 나면 같은 계획으로 재시도한다. 완료한 후보의 영수증은 `task-status`의 `archive.handoff.candidates`에 남는다. 한 작업의 모든 후보를 제출하고 나면 publish 담당자가 기존 아카이빙 명령으로 정리를 마친다. 일부 후보를 여러 묶음으로 제출할 수 있으며 보류한 노트와 근거는 보존한다.
+
 정리 전에 재사용할 관찰, 적용 조건, 재현 근거와 민감 정보를 검토한다. 목표 작업에서는 기존 `knowledge.observe`로 관찰을 기록하고 `knowledge.search`의 프로젝트 범위로 다시 찾아 확인한다. 일반 작업에서는 기준 checkout의 `.ai_planning/knowledge/outbox/<작업 ID>/`와 작업 worktree의 새 후보를 확인한다. 추가 후보는 checkout 상대 경로로 `--candidate <경로>`를 반복 지정한다. 로컬 지식 모드나 원격 없는 프로젝트에서는 기준 checkout에 후보와 참조 파일을 함께 보존하고 해시를 확인한다. 중앙 연결 시 지속 승인 정책을 후보와 각 근거에 적용한다.
+
+`submission-policy --note-candidates`는 리드 확정 노트의 종류를 지속 공유 범위에 추가한다. `--candidate-path`는 수동 후보 폴더의 범위를 지정한다. 근거 공유는 지정한 `--evidence-path`와 프로젝트·중앙 목적지에 귀속한다. 파일 없는 커밋 근거는 근거 디렉터리를 생략할 수 있다.
 
 ## 배정과 실행
 

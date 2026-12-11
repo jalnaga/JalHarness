@@ -26,14 +26,17 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def select_review(reviews, candidate_id, head, fail):
+def select_review(reviews, candidate_id, head, fail, *, bundle_member=None):
     """명시적 검토 사슬은 배치 순서 대신 유일한 leaf를 선택한다.
 
     submission-status와 knowledge-check가 같은 판정을 쓰도록 공용 함수로 둔다.
     fail은 메시지를 받아 예외를 일으키는 호출 가능 객체다.
     """
     relevant = [r for r in reviews if r.get("candidate_id") == candidate_id]
-    matching = [r for r in relevant if r.get("submission_head") == head]
+    if bundle_member is not None:
+        matching = [r for r in relevant if r.get("bundle_member") == bundle_member]
+    else:
+        matching = [r for r in relevant if r.get("submission_head") == head and "bundle_member" not in r]
     if relevant and not matching:
         fail("검토 기록의 submission head가 현재 후보 head와 다릅니다.")
     if not matching:
@@ -198,7 +201,11 @@ class Submission:
         return result
 
     def check_policy_scopes(self, policy):
-        self.scopes(policy.get("candidate_paths"))
+        notes = policy.get("note_candidates", False)
+        if type(notes) is not bool:
+            self.fail("확정 노트 공유 정책은 참 또는 거짓이어야 합니다.")
+        if not notes or policy.get("candidate_paths") != []:
+            self.scopes(policy.get("candidate_paths"))
         # 파일 참조가 없는 후보만 지속 승인하면 근거 경로에 권한을 부여할 필요가 없다.
         if policy.get("evidence_paths") != []:
             self.scopes(policy.get("evidence_paths"))
@@ -303,8 +310,12 @@ class Submission:
         return [{key: value for key, value in item.items() if key != "blobs"} for item in candidates]
 
     def policy(self):
-        proposed = dict(self.targets, candidate_paths=self.scopes(self.args.candidate_path),
-                        evidence_paths=self.scopes(self.args.evidence_path))
+        notes = getattr(self.args, "note_candidates", False)
+        paths = self.args.candidate_path
+        proposed = dict(self.targets, candidate_paths=self.scopes(paths) if paths or not notes else [],
+                        evidence_paths=self.scopes(self.args.evidence_path) if self.args.evidence_path else [])
+        if notes:
+            proposed["note_candidates"] = True
         existing = self.project / POLICY
         details = {"policy": proposed, "project_manifest_sha256": self.file_hash(".jal-harness/project.json"),
                    "discovery_sha256": self.file_hash(DISCOVERY), "previous_sha256": sha(existing.read_bytes()) if existing.exists() else None,
@@ -1087,7 +1098,11 @@ class Submission:
         for match in re.finditer(r"<!-- jal-harness-review (.*?) -->", raw.stdout.decode("utf-8")):
             review = self.object(match.group(1), "중앙 검토")
             reviews.append(review)
-        review = self.select_review(reviews, record["candidate_id"], record["head_sha"])
+        if record.get("bundle_member"):
+            review = select_review(reviews, record["candidate_id"], record["pr_head_sha"], self.fail,
+                                   bundle_member=record["bundle_member"])
+        else:
+            review = self.select_review(reviews, record["candidate_id"], record["head_sha"])
         if review is None:
             return
         if review.get("decision") not in REVIEW_DECISIONS or not isinstance(review.get("remaining", []), list):
@@ -1189,7 +1204,11 @@ class Submission:
             if self.args.refresh and record["head_sha"]:
                 record["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
                 try:
-                    self.refresh_note_status(record, note)
+                    if note.get("bundle_id"):
+                        from submission_bundle import refresh_status
+                        refresh_status(self, record, note)
+                    else:
+                        self.refresh_note_status(record, note)
                     record.update(last_checked_at=record["last_attempt_at"], last_error=None)
                 except (self.api.WorkflowError, self.api.RESOLVER.ResolveError, OSError, ValueError, TypeError, KeyError) as error:
                     record.update(last_error=str(error), review_status="unconfirmed")

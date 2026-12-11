@@ -109,6 +109,78 @@ def safe_relative(value):
         return False
     return all(part not in ("", ".", "..") for part in value.split("/"))
 
+SUBMISSION_BUNDLES = ".ai_planning/knowledge/inbox/bundles"
+BUNDLE_ID = re.compile(r"[a-f0-9]{32}")
+BUNDLE_ATTRIBUTION = ("project_id", "project_remote", "task_id", "note_id", "version", "source_ref",
+                      "source_sha", "body_sha256", "evidence")
+
+
+def bundle_prefix(identifier):
+    return SUBMISSION_BUNDLES + "/" + identifier
+
+
+def bundle_body_path(identifier, member):
+    return bundle_prefix(identifier) + "/members/" + member["note_id"] + "/candidate.json"
+
+
+def bundle_evidence_path(identifier, member, relative):
+    return bundle_prefix(identifier) + "/members/" + member["note_id"] + "/evidence/" + relative
+
+
+def bundle_paths(manifest):
+    identifier = manifest["bundle_id"]
+    paths = [bundle_prefix(identifier) + "/manifest.json"]
+    for member in manifest["members"]:
+        paths.append(bundle_body_path(identifier, member))
+        paths.extend(bundle_evidence_path(identifier, member, entry["path"]) for entry in member["evidence"])
+    return sorted(paths)
+
+
+def bundle_evidence_relative(value):
+    return (safe_relative(value) and ":" not in value and not any(ord(char) < 32 for char in value)
+            and all(part.casefold() not in (".git", ".jal-harness", ".jal-goal-state")
+                    and not part.endswith((".", " ")) for part in value.split("/")))
+
+
+def validate_submission_bundle(identifier, manifest, read):
+    if (not BUNDLE_ID.fullmatch(identifier) or not isinstance(manifest, dict)
+            or manifest.get("schema_version") != 1 or manifest.get("bundle_id") != identifier
+            or not HEX_COMMIT.fullmatch(str(manifest.get("central_base")))
+            or not isinstance(manifest.get("members"), list) or not manifest["members"]):
+        raise ValueError("묶음 manifest의 판본·식별자·기본 SHA를 확인하세요.")
+    members, note_ids = {}, set()
+    for row in manifest["members"]:
+        if not isinstance(row, dict) or set(row) != set(BUNDLE_ATTRIBUTION):
+            raise ValueError("묶음 구성원의 출처와 해시를 확인하세요.")
+        candidate = f"jal-harness:{row['project_id']}:{row['body_sha256']}"
+        note = row["note_id"]
+        if (not CANDIDATE_ID.fullmatch(candidate) or not BUNDLE_ID.fullmatch(str(note)) or note in note_ids
+                or type(row["version"]) is not int or row["version"] < 1
+                or not HEX_COMMIT.fullmatch(str(row["source_sha"]))
+                or row["source_ref"] != f"refs/heads/jal-harness/bundle-sources/{identifier}/{note}"
+                or not isinstance(row["evidence"], list) or candidate in members
+                or not isinstance(row["project_remote"], str) or not isinstance(row["task_id"], str)):
+            raise ValueError("묶음 후보·출처 식별자가 다르거나 중복됩니다.")
+        payload = read(bundle_body_path(identifier, row))
+        if payload is None or sha256(payload) != row["body_sha256"]:
+            raise ValueError("묶음 후보 본문 해시가 다릅니다.")
+        body = json.loads(payload)
+        if not isinstance(body, dict) or any(body.get(k) != row[k] for k in ("note_id", "project_id", "task_id")):
+            raise ValueError("묶음 후보의 프로젝트·작업·노트 출처가 다릅니다.")
+        paths = set()
+        for entry in row["evidence"]:
+            if (not isinstance(entry, dict) or set(entry) != {"path", "sha256"}
+                    or not bundle_evidence_relative(entry["path"]) or entry["path"] in paths
+                    or not HEX_SHA256.fullmatch(str(entry["sha256"]))):
+                raise ValueError("묶음 근거 경로와 해시가 올바르지 않습니다.")
+            paths.add(entry["path"])
+            raw = read(bundle_evidence_path(identifier, row, entry["path"]))
+            if raw is None or sha256(raw) != entry["sha256"]:
+                raise ValueError("묶음 근거 해시가 다릅니다: " + entry["path"])
+        members[candidate] = row
+        note_ids.add(note)
+    return members
+
 
 class Checker:
     def __init__(self, args, api):
@@ -397,11 +469,30 @@ class Checker:
         return result
 
     def check_bundles(self):
+        self.bundle_members = {}
         dirs = self.bundle_dirs()
         if self.merge_base is not None:
             dirs = [prefix for prefix in dirs if any(path.startswith(prefix + "/") for path in self.changed)]
         for prefix in dirs:
             self.check_bundle(prefix)
+        for relative in self.walk_files(SUBMISSION_BUNDLES):
+            parts = PurePosixPath(relative).relative_to(SUBMISSION_BUNDLES).parts
+            if len(parts) != 2 or parts[-1] != "manifest.json" or not BUNDLE_ID.fullmatch(parts[0]):
+                continue
+            prefix = str(PurePosixPath(relative).parent)
+            try:
+                manifest = json.loads(self.read_bytes(relative) or b"")
+                read = lambda path: None if self.symlink_inside(prefix, path) else self.read_bytes(path)
+                if self.symlink_inside(prefix, relative):
+                    raise ValueError("묶음 manifest가 링크입니다.")
+                members = validate_submission_bundle(parts[0], manifest, read)
+                if sorted(self.walk_files(prefix)) != bundle_paths(manifest):
+                    raise ValueError("묶음 경로가 manifest의 목록과 다릅니다.")
+                if set(self.bundle_members) & members.keys():
+                    raise ValueError("같은 후보가 여러 묶음에 있습니다.")
+                self.bundle_members.update(members)
+            except (ValueError, OSError, TypeError, KeyError) as error:
+                self.fail("bundle", relative, str(error))
 
     def check_bundle(self, prefix):
         project_id, digest = prefix.split("/")[-2:]
@@ -538,6 +629,12 @@ class Checker:
             if relative == INBOX:
                 continue
             parts = relative.split("/")
+            if relative.startswith(SUBMISSION_BUNDLES + "/") and len(parts) > 5 and BUNDLE_ID.fullmatch(parts[4]):
+                bundle = "/".join(parts[:5]) + "/"
+                if state == "A" and not any(path.startswith(bundle) for path in self.old_paths):
+                    continue
+                self.fail("scope", relative, "접수한 공동 제출 묶음의 파일은 그대로 보존합니다.")
+                continue
             if relative.startswith(INBOX_ROOT + "/") and len(parts) >= 6 and HEX_SHA256.fullmatch(parts[4]):
                 prefix = "/".join(parts[:5]) + "/"
                 existed = any(path.startswith(prefix) for path in self.old_paths)
@@ -700,7 +797,9 @@ class Checker:
         pairs = sorted({(data["candidate_id"], data["submission_head"]) for data in valid})
         for candidate, head in pairs:
             try:
-                self.select_review(parsed_all, candidate, head, chain_fail)
+                scoped = [r for r in valid if r["candidate_id"] == candidate and r["submission_head"] == head]
+                for row in scoped:
+                    self.select_review(parsed_all, candidate, head, chain_fail, bundle_member=row.get("bundle_member"))
             except ChainError as error:
                 self.fail("review", INBOX, f"검토 사슬 위반({candidate}, {head}): {error} "
                           "review_id/supersedes는 후보 이력 전체에서 유일한 선형 사슬이어야 하고 구형 주석과 섞지 않습니다.")
@@ -712,6 +811,7 @@ class Checker:
             if len(heads) > 1:
                 self.fail("review", INBOX, f"같은 승격 PR을 가리키는 검토 주석의 head_sha가 서로 다릅니다: {url}")
         self.new_reviews = valid if self.merge_base is not None else []
+        self.parsed_reviews = parsed_all
 
     @staticmethod
     def review_errors(data):
@@ -744,6 +844,11 @@ class Checker:
                     errors.append("promotions[].documents는 비어 있지 않은 정식 concept 경로 목록이어야 합니다.")
         if "remaining" in data and not isinstance(data["remaining"], list):
             errors.append("remaining은 목록이어야 합니다.")
+        if "bundle_member" in data:
+            member = data["bundle_member"]
+            if (not isinstance(member, dict) or set(member) != set(BUNDLE_ATTRIBUTION)
+                    or candidate != f"jal-harness:{member.get('project_id')}:{member.get('body_sha256')}"):
+                errors.append("bundle_member는 검토한 묶음 구성원에 귀속되어야 합니다.")
         if data.get("decision") == "duplicate":
             other = data.get("duplicate_of")
             if not isinstance(other, str) or not CANDIDATE_ID.fullmatch(other) or other == candidate:
@@ -796,8 +901,21 @@ class Checker:
                 self.fail("candidate_link", LOG,
                           f"log.md에 후보 ID가 없습니다: {identity}. {ID_CONTRACT} 승격 항목에 같은 ID를 적으세요.")
             if not self.path(bundle).is_file():
-                self.warn("candidate_link", bundle,
-                          f"현재 트리에 후보 묶음이 없습니다: {identity}. 후보 PR이 아직 병합되지 않았다면 원격 PR head에서 묶음을 대조하세요.")
+                if identity not in self.bundle_members:
+                    self.warn("candidate_link", bundle,
+                              f"현재 트리에 후보 묶음이 없습니다: {identity}. 후보 PR이 아직 병합되지 않았다면 원격 PR head에서 묶음을 대조하세요.")
+            bundle_review = any(row.get("candidate_id") == identity and "bundle_member" in row
+                                for row in self.parsed_reviews)
+            if identity in self.bundle_members or bundle_review:
+                try:
+                    member = self.bundle_members.get(identity)
+                    if member is None:
+                        raise ChainError("현재 트리에서 검토할 묶음 구성원을 확인할 수 없습니다.")
+                    vote = self.select_review(self.parsed_reviews, identity, None, chain_fail, bundle_member=member)
+                    if not vote or vote.get("decision") not in ("accepted", "duplicate"):
+                        raise ChainError("현재 구성원에 적용되는 승인 판정이 없습니다.")
+                except ChainError as error:
+                    self.fail("candidate_link", None, f"묶음 후보 {identity}: {error}")
         for data in self.new_reviews:
             identity = data["candidate_id"]
             documents = [doc for link in data.get("promotions", []) for doc in link.get("documents", [])]

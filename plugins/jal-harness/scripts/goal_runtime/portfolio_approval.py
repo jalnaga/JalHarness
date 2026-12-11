@@ -73,15 +73,21 @@ def prepare(state, paths, database, req):
             role = "integrate"
         project_options = options.get(key, {})
         if (not isinstance(project_options, dict) or project_options.keys() - {
-                "candidate", "retain_resources", "knowledge_decision", "persist_candidate_path", "persist_evidence_path"}):
+                "candidate", "retain_resources", "knowledge_decision", "persist_candidate_path", "persist_evidence_path",
+                "persist_note_candidates", "bundle_coordinator"}):
             raise GoalError("invalid_approval_project_options")
         for field in ("candidate", "persist_candidate_path", "persist_evidence_path"):
             value = project_options.get(field, [])
             if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
                 raise GoalError("invalid_approval_project_paths")
         if (type(project_options.get("retain_resources", False)) is not bool
+                or type(project_options.get("persist_note_candidates", False)) is not bool
                 or project_options.get("knowledge_decision") not in (None, "once", "persist", "defer")):
             raise GoalError("invalid_approval_project_options")
+        if "bundle_coordinator" in project_options:
+            coordinator = project_options["bundle_coordinator"]
+            if not isinstance(coordinator, str) or not coordinator.strip():
+                raise GoalError("invalid_approval_project_options")
         if previous:
             prior_scope = previous["scope"]
             project_options = dict(candidate=prior_scope["knowledge"]["explicit"],
@@ -99,6 +105,11 @@ def prepare(state, paths, database, req):
         if not tasks.stage_actor(task, role, tasks.archive_policy()):
             pending[key] = dict(status="assignment_pending", role=role, lead=member["lead"])
             continue
+        if role == "integrate":
+            error = tasks.acceptance_error(task, Path(task["worktree"]), member["head_sha"], archive.get("verify_command"))
+            if error:
+                pending[key] = dict(status="acceptance_evidence_required", **error)
+                continue
         tasks.args.stage = role
         tasks.args.verify_command = json.dumps(archive["verify_command"])
         details = tasks.archive(inspect_stage=True, inspect_final=True)

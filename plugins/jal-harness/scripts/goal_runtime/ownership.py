@@ -59,7 +59,8 @@ def compat_save(common, data, marker):
 def validate_claims(db, document):
     for attempt in store.project_attempts(db):
         if workers.holds_resources(attempt) and any(
-            workers.overlaps(row["scopes"], attempt["scope"]) for row in document["tasks"]
+            not row.get("editing_released") and workers.overlaps(row["scopes"], attempt["scope"])
+            for row in document["tasks"]
         ):
             raise GoalError("ownership_conflict")
 
@@ -79,19 +80,20 @@ def guard_claim(db, common, checkout, request):
         registry = json.loads(row[0])
     elif registry.get("schema_version") != 1:
         raise GoalError("unknown_ownership")
+    active = [task for task in registry["tasks"] if not task.get("editing_released")]
     if request["scope"]:
         from .delivery import read, ensure_work
         delivery = read(db, request["goal_id"])
         if delivery and Path(checkout).resolve() == Path(delivery["worktree"]):
             ensure_work(delivery)
-            owner = next((t for t in registry["tasks"] if t["task_id"] == delivery["task"]), None)
+            owner = next((t for t in active if t["task_id"] == delivery["task"]), None)
             if (owner and owner["coordinator"] == delivery["lead"] and owner["worktree"] == delivery["worktree"]
                     and owner["branch"] == delivery["feature_branch"] and workers.within(request["scope"], owner["scopes"])
-                    and not any(workers.overlaps(t["scopes"], request["scope"]) for t in registry["tasks"] if t != owner)):
+                    and not any(workers.overlaps(t["scopes"], request["scope"]) for t in active if t != owner)):
                 return
         if not migrated(json.loads(path.read_bytes())):
             raise GoalError("ownership_migration_required")
-    if any(workers.overlaps(task["scopes"], request["scope"]) for task in registry["tasks"]):
+    if any(workers.overlaps(task["scopes"], request["scope"]) for task in active):
         raise GoalError("ownership_conflict")
 
 
@@ -125,6 +127,7 @@ def validate(tasks, data):
         for other in rows[:index]:
             if (row["task_id"] not in families[other["task_id"]]
                     and other["task_id"] not in families[row["task_id"]]
+                    and not row.get("editing_released") and not other.get("editing_released")
                     and workers.overlaps(row["scopes"], other["scopes"])):
                 tasks.fail("겹치는 소유 범위입니다.")
 

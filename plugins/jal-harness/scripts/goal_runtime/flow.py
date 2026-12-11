@@ -184,6 +184,7 @@ def drive(checkout, path, goal, request, on_goal_created, delivery=None, plan_on
             if delivery:
                 state["delivery_worktree"] = delivery["worktree"]
                 state["status"] = "active"
+                state.update(mode=delivery.get("mode", "autonomous"), checkpoints=delivery.get("checkpoints", []))
                 if single_repo:
                     state["single_repo"] = True
             state.update(lead=lead, run_host=host.selected(), run_request=original, base_sha=base, planning_pending=True,
@@ -663,6 +664,11 @@ def drive(checkout, path, goal, request, on_goal_created, delivery=None, plan_on
     if any(r["status"] != "resolved" for n in state["notes"] if not n.get("notice") or n.get("required")
            for r in n["recipients"]):
         raise GoalError("unresolved_notes")
+    if delivery and delivery.get("checkpoints"):
+        from . import validation
+        manual = validation.delivery_checkpoints(checkout, path, goal, lead, delivery["checkpoints"])
+        if manual:
+            return dict(goal_id=goal, status="waiting_user", checks=manual)
     predecessors = {e["predecessor"] for e in state["dependencies"]}
     outputs = {k: a["host_receipt"]["output"] for k, a in current.items() if k not in predecessors}
     materials = [m for m in state.get("review_units", {}).values() if not single_repo or m["status"] == "applied"]

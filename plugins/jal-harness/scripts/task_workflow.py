@@ -212,7 +212,8 @@ class Tasks:
         load_ownership().check_legacy_start(self.common, scopes)
         parent = next((row for row in data['tasks'] if row['task_id'] == self.args.parent_task), None)
         within = lambda child, root: child == root or child.startswith(root + '/')
-        if self.args.parent_task and (parent is None or not all(any(within(scope, area) for area in parent['scopes']) for scope in scopes)):
+        if self.args.parent_task and (parent is None or parent.get('editing_released')
+                                      or not all(any(within(scope, area) for area in parent['scopes']) for scope in scopes)):
             self.fail('부모 작업의 소유 범위 안에서만 재배정할 수 있습니다.')
         ancestors = set()
         cursor = parent
@@ -220,16 +221,23 @@ class Tasks:
             ancestors.add(cursor['task_id'])
             cursor = next((row for row in data['tasks'] if row['task_id'] == cursor.get('parent_task')), None)
         for row in data['tasks']:
-            if row['task_id'] not in ancestors and any(within(a, b) or within(b, a) for a in scopes for b in row['scopes']):
+            if (not row.get('editing_released') and row['task_id'] not in ancestors
+                    and any(within(a, b) or within(b, a) for a in scopes for b in row['scopes'])):
                 self.fail(f"다른 작업과 편집 범위가 겹칩니다: {row['task_id']}")
         with tempfile.TemporaryDirectory(prefix='jh-task-') as temporary:
             guidance, files = self.guidance(Path(temporary))
         task = dict(task_id=identifier, coordinator=self.args.coordinator, worktree=str(work), branch=branch,
                     scopes=scopes, guidance=guidance, final_approval_required=True)
+        mode, checkpoints = self.args.mode, self.args.checkpoint
+        if (mode == 'autonomous' and checkpoints) or len(set(checkpoints)) != len(checkpoints):
+            self.fail('개입형 작업의 확인 지점 ID를 중복 없이 지정하세요.')
+        task.update(mode=mode, checkpoints=checkpoints)
         delivery = importlib.import_module('.delivery', load_ownership().__package__)
         record = delivery.status(self.base, identifier)
         if record and record["status"] == "allocating" and record["worktree"] == str(work) and record["lead"] == self.args.coordinator:
             task["product_delivery"] = True
+            if record.get("handoff_protocol"):
+                task["handoff_protocol"] = record["handoff_protocol"]
         if self.args.parent_task:
             task['parent_task'] = self.args.parent_task
         details = dict(before=data, task=task, head=self.git(work, 'rev-parse', 'HEAD').stdout.strip())
@@ -383,12 +391,14 @@ class Tasks:
                 record.update(status="archived", merge_sha=state["integrated"], verified_sha=state["verified_head"],
                               verified_by=state.get("verified_by") or record.get("verified_by") or task["coordinator"],
                               cleanup="released")
+                if state.get("handoff"):
+                    record["handoff"] = state["handoff"]
                 delivery.save(record)
         if task.get('archive', {}).get('verified_head'):
             state = task['archive']
             data.setdefault('archive_receipts', {})[task['task_id']] = {
                 key: state[key] for key in ('source', 'integrated', 'verified_head', 'verified_by', 'accepted_by', 'uat',
-                                            'accept_verification', 'verification', 'product_status') if key in state}
+                                            'accept_verification', 'verification', 'product_status', 'handoff') if key in state}
             if self.approval.required(task):
                 data['archive_receipts'][task['task_id']].update(
                     final_approval=(dict(portfolio=task['portfolio'], request_id=state.get('approval_request_id'))
@@ -454,7 +464,14 @@ class Tasks:
         cleanup = importlib.import_module('.cleanup_scope', load_ownership().__package__)
         return cleanup.observe(scoped, task, data['tasks'], self.cleanup_git, self.checkout_rows())
 
-    def remove_worktree(self, task, work, state, checkpoint, *, scoped=None, data=None, intended=None):
+    def remove_worktree(self, task, work, state, checkpoint, *, scoped=None, data=None, intended=None,
+                        check_windows_idle=False):
+        def check_occupancy(path):
+            if check_windows_idle:
+                from goal_runtime.windows_cleanup import tree_is_idle
+                if not tree_is_idle(path):
+                    self.fail('작업 경로에 열린 파일이나 프로세스가 있어 정리 상태를 보존합니다.')
+
         if scoped:
             current, observed = self.scoped_cleanup_observation(scoped, task, data)
             if current != work or intended != observed or self.scoped_cleanup(task) != scoped:
@@ -475,6 +492,7 @@ class Tasks:
             if self.scoped_cleanup_observation(scoped, task, data) != (moved, intended):
                 self.fail('archive_cleanup_registration_changed')
             check_ready(moved)
+            check_occupancy(moved)
             self.git(self.base, 'worktree', 'remove', str(moved))
             return
         if os.name == 'nt':
@@ -485,6 +503,7 @@ class Tasks:
             checkpoint('cleanup_pending')
             self.git(self.base, 'worktree', 'move', str(work), str(moved))
             work = moved
+        check_occupancy(work)
         self.git(self.base, 'worktree', 'remove', str(work))
 
     def default(self, allow_project_branch=False):
@@ -524,6 +543,43 @@ class Tasks:
             info = executable.stat()
             environment.update(size=info.st_size, mtime_ns=info.st_mtime_ns)
         return dict(tree=tree, argv=argv, environment=environment, reusable=bool(executable and not external))
+
+    def artifact(self, work, relative):
+        path = PurePosixPath(relative)
+        if (not relative or path.is_absolute() or PureWindowsPath(relative).drive or '\\' in relative
+                or path.as_posix() != relative or any(part in ('..', '.git') for part in path.parts)):
+            self.fail('인수 산출물은 작업 checkout 안의 상대 경로여야 합니다.')
+        target = work / path
+        self.api.no_symlink_path(target)
+        digest = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else None
+        return dict(path=relative, sha256=digest)
+
+    @cached_property
+    def validation(self):
+        return importlib.import_module('.validation', load_ownership().__package__)
+
+    def acceptance_error(self, task, work, source, argv):
+        state = task.get('archive', {})
+        proof = state.get('accept_verification', {})
+        if (proof.get('exit_code') != 0 or not proof.get('environment')
+                or state.get('accepted_by') != self.stage_actor(task, 'accept', self.archive_policy())):
+            return dict(reason='verification_missing')
+        if state.get('source') != source:
+            return dict(reason='source_changed', expected=state.get('source'), observed=source)
+        current = dict(argv=argv, tree=self.git(work, 'rev-parse', source + '^{tree}').stdout.strip())
+        expected = {key: proof.get(key) for key in current}
+        if expected != current:
+            return dict(reason='verification_changed', expected=expected, observed=current)
+        try:
+            uat = self.validation.archive_uat(self.base, work, task, source)
+        except self.validation.GoalError as exc:
+            return dict(reason='uat_incomplete', observed=str(exc))
+        if not state.get('uat') or (uat and uat != state['uat']):
+            return dict(reason='uat_incomplete', expected=state.get('uat'), observed=uat)
+        for accepted in state.get('artifacts', []):
+            observed = self.artifact(work, accepted['path'])
+            if observed != accepted:
+                return dict(reason='artifact_changed', expected=accepted, observed=observed)
 
     def verify(self, root, argv, head):
         result = subprocess.run(argv, cwd=root, check=False, timeout=900)
@@ -1088,8 +1144,12 @@ class Tasks:
                 print(json.dumps(task['final_approval'], ensure_ascii=False, indent=2))
                 return
             return self.approval.pending(self, 'acceptance_pending', task=task['task_id'], phase=phase)
-        if phase == 'accepted' and not archive.get('uat'):
-            return self.approval.pending(self, 'uat_pending', task=task['task_id'])
+        if phase == 'accepted':
+            work = Path(task['worktree'])
+            source = self.git(work, 'rev-parse', 'HEAD').stdout.strip()
+            error = self.acceptance_error(task, work, source, archive.get('verify_command'))
+            if error:
+                return self.approval.pending(self, 'acceptance_evidence_required', task=task['task_id'], **error)
         role = 'integrate' if phase == 'accepted' else 'publish'
         if not self.stage_actor(task, role, self.archive_policy()):
             return self.approval.pending(self, 'assignment_pending', task=task['task_id'], role=role)
@@ -1149,8 +1209,11 @@ class Tasks:
             source = self.git(work, 'rev-parse', 'HEAD').stdout.strip()
             if not self.clean(work):
                 self.fail('작업 worktree에 미커밋 자료가 있습니다.')
-        elif stage == 'cleanup_pending' or (stage == 'submission_pending' and state.get('work_removed_after_preservation')):
+        elif stage == 'cleanup_pending' or (stage == 'submission_pending' and (
+                state.get('work_removed_after_preservation') or (task.get('editing_released') and state.get('handoff')))):
             source = state['source']
+            if task.get('editing_released') and state.get('handoff'):
+                state['work_removed_after_preservation'] = True
         else:
             self.fail('정리 단계 이전에 작업 worktree가 없어졌습니다. 근거와 소유권을 보존합니다.')
         try:
@@ -1159,14 +1222,30 @@ class Tasks:
             self.fail('검증 명령은 JSON argv 배열이어야 합니다.')
         if not isinstance(argv, list) or not argv or not all(isinstance(v, str) and v for v in argv):
             self.fail('검증 명령은 비어 있지 않은 문자열 argv 배열이어야 합니다.')
+        uat_runs = getattr(self.args, 'uat_run', [])
+        artifact_paths = getattr(self.args, 'artifact', [])
+        if action != 'accept' and (uat_runs or artifact_paths):
+            self.fail('UAT 실행과 산출물은 인수 단계에서 지정하세요.')
+        artifacts = []
+        uat = state.get('uat')
+        if action == 'accept':
+            try:
+                verified_uat = self.validation.archive_uat(self.base, work, task, source, uat_runs)
+            except self.validation.GoalError as exc:
+                self.fail(str(exc))
+            uat = verified_uat or getattr(self.args, 'uat', None)
+            artifacts = [self.artifact(work, path) for path in sorted(set(artifact_paths))]
+            if any(not item['sha256'] for item in artifacts):
+                self.fail('지정한 인수 산출물이 없습니다.')
         default, origin = self.default(approval_required)
         if task['branch'] == default:
             self.fail('프로젝트 기본 브랜치는 작업 정리 대상이 아닙니다.')
         product = None
+        delivery_row = None
         if task.get("product_delivery"):
             delivery = importlib.import_module('.delivery', load_ownership().__package__)
             delivery_pr = importlib.import_module('.delivery_pr', delivery.__package__)
-            product = delivery.status(self.base, task["task_id"])
+            product = delivery_row = delivery.status(self.base, task["task_id"])
             if (not product or product["target_branch"] != default or product["feature_branch"] != task["branch"]
                     or product["worktree"] != task["worktree"] or product["lead"] != task["coordinator"]):
                 self.fail("제품 전달 배정과 아카이빙 대상이 다릅니다.")
@@ -1234,6 +1313,10 @@ class Tasks:
             choice = None
         if previous_decision.get('choice') == 'persist':
             allowed_policy.add(hashlib.sha256(self.api.encoded(previous_decision['policy'])).hexdigest())
+        handed_off = task.get('editing_released') and state.get('handoff')
+        if handed_off:
+            # 다른 작업이 정책을 갱신해도 이미 인수한 정확한 후보의 정리 범위는 유지한다.
+            policy_sha256 = state.get('policy_sha256')
         if resumable and 'policy_sha256' in state and policy_sha256 not in allowed_policy:
             self.fail('최초 자료 보존·제출의 승인 정책이 바뀌었습니다. 범위를 다시 확인하세요.')
         resources = self.cleanup_resources(task, scoped, data)
@@ -1243,12 +1326,16 @@ class Tasks:
             self.fail('로컬 작업 ref의 tip이 바뀌어 보존합니다.')
         remote_current = self.remote_tip('refs/heads/' + task['branch']) if origin else None
         reader = self.candidate_context(self.base, origin)
+        from goal_runtime import archive_handoff
+        handoff_items = archive_handoff.observations(self, task, delivery_row, source)
         if knowledge and reader.targets != knowledge['targets']:
             self.fail('고정한 프로젝트·중앙 식별자나 제출 원격이 변경되었습니다.')
         policy = knowledge['original_policy'] if knowledge else (self.api.read_json(policy_path) if policy_path.is_file() else None)
         if policy is not None:
             reader.check_policy_scopes(policy)
         explicit = [] if member else sorted(set(self.args.candidate or []))
+        if task.get('handoff_protocol') and explicit:
+            self.fail('확정 노트는 delivery.complete에서 지정하세요.')
         additions = set()
         pinned_knowledge = knowledge
         if knowledge:
@@ -1262,11 +1349,23 @@ class Tasks:
         directories = sorted(set((policy or {}).get('candidate_paths', []) + [outbox, outbox + '/' + task['task_id']]))
         work_reader = self.candidate_context(work, origin)
         def discover_work():
+            if task.get('handoff_protocol'):
+                return {}, []
             return self.work_candidates(work_reader, directories, explicit, policy)
         work_items, material_candidates = discover_work() if exists else ({}, [])
-        local_material = self.material(work, material_candidates) if exists else None
+        pinned_material = state.get('material') or {}
+
+        def observed_material(candidates):
+            if task.get('handoff_protocol'):
+                # 이전 인수에서 고정한 로컬 파일만 계속 확인한다. 다음 작업의 자료는 추가하지 않는다.
+                paths = (work_reader.relative(path) for path in pinned_material)
+                return {path: digest for path in paths if (digest := work_reader.file_hash(path)) is not None}
+            return self.material(work, candidates)
+
+        local_material = (observed_material(material_candidates) if exists else
+                          pinned_material if task.get('handoff_protocol') else None)
         copied = set(state.get('approval_base_material', []))
-        if approval_required and stage == 'submission_pending' and knowledge and inspect_final:
+        if approval_required and stage == 'submission_pending' and knowledge and inspect_final and not handoff_items:
             knowledge, refreshed = self.approval.refresh_knowledge(
                 self, reader, knowledge, state, work_items, policy, task['task_id'],
                 [row['task_id'] for row in data['tasks'] if row != task])
@@ -1274,7 +1373,7 @@ class Tasks:
             policy = knowledge['original_policy']
         elif approval_required and stage == 'submission_pending' and knowledge and action == 'publish':
             approved = approval_grant['scope']
-            if approved['stages'] == ['publish']:
+            if approved['stages'] == ['publish'] and not handoff_items:
                 knowledge, refreshed = self.approval.refresh_knowledge(
                     self, reader, knowledge, state, work_items, policy, task['task_id'],
                     [row['task_id'] for row in data['tasks'] if row != task])
@@ -1291,7 +1390,12 @@ class Tasks:
             others = [row['task_id'] for row in data['tasks'] if row != task]
             if additions:
                 self.check_pinned(reader, pinned_knowledge, work_items)
-            knowledge = self.knowledge_scope(reader, state, work_items, explicit, policy, task['task_id'], others)
+            if task.get('handoff_protocol'):
+                knowledge = dict(targets=reader.targets, original_policy=policy, explicit=[], base_paths=[],
+                                 policy_approved=[], outside_policy={}, candidates=[], submitted={}, decision=None,
+                                 status='no_candidates')
+            else:
+                knowledge = self.knowledge_scope(reader, state, work_items, explicit, policy, task['task_id'], others)
             if product and not approval_required:
                 # 레거시 자료는 로컬에 보존하고 중앙 제출은 리드가 확정한 DB 노트로 한정한다.
                 knowledge.update(candidates=[], policy_approved=[], outside_policy={}, status="no_candidates")
@@ -1324,7 +1428,8 @@ class Tasks:
         if exists and stage not in ('submission_pending', 'cleanup_pending'):
             # 최초 실행·push_pending은 검증·병합·push·상태 기록 전에 확실한 자료 충돌을 거부한다.
             self.precheck_material(work, source, base_head, state.get('material', local_material))
-        central_enabled = reader.project_manifest.get("knowledge_mode") != "local"
+        central_enabled = (reader.project_manifest.get("knowledge_mode") != "local"
+                           and (not task.get('handoff_protocol') or bool(reader.targets['central_remote'])))
         decision = self.knowledge_plan(knowledge, choice, stage, origin if central_enabled else None)
         if batch_policy and choice == 'persist' and previous_decision.get('choice') != 'persist':
             for field in ('candidate_paths', 'evidence_paths'):
@@ -1338,7 +1443,9 @@ class Tasks:
         if group:
             details['pr_group'] = group
             details['merge_commits'] = merges
-        details['uat'] = getattr(self.args, 'uat', None) or state.get('uat')
+        details['uat'] = uat
+        if artifacts:
+            details['artifacts'] = artifacts
         details['cleanup_targets'] = ([resources['path']] if resources['exists'] else []) + (
             ['refs/heads/' + task['branch']] if resources['local_tip'] else []) + (
             ['origin/' + task['branch']] if remote_current and not approval_required else [])
@@ -1362,6 +1469,11 @@ class Tasks:
                                          observed_target=self.remote_tip("refs/heads/" + default),
                                          url=product.get("url"))
         details['central_enabled'] = central_enabled
+        if handoff_items:
+            from project_discovery import note_policy
+            details['handoff_items'] = handoff_items
+            details['note_policy'] = note_policy(self.api.RESOLVER, self.base, reader.targets['central_id'],
+                                                 reader.targets['project_id'])
         details['approval_base_material'] = sorted(copied)
         grant = None
         if approval_required and action in ('integrate', 'publish') and not inspect_final:
@@ -1428,6 +1540,10 @@ class Tasks:
                 if not (reused or (not getattr(self.args, 'reverify', False) and key['reusable']
                                    and accepted == dict(key, exit_code=0))):
                     self.verify(work, argv, source)
+                if any(self.artifact(work, item['path']) != item for item in artifacts):
+                    self.fail('검증 실행 중 인수 산출물이 변경되었습니다.')
+                if isinstance(uat, list) and self.validation.archive_uat(self.base, work, task, source) != uat:
+                    self.fail('검증 실행 중 UAT 근거가 변경되었습니다.')
                 if product:
                     def begin_ready(pr):
                         product.pop("accepted_sha", None)
@@ -1451,8 +1567,10 @@ class Tasks:
                                    accept_evidence=evidence)
                     delivery.save(product)
                 state['accept_verification'] = dict(key, exit_code=0)
-                if getattr(self.args, 'uat', None):
-                    state['uat'] = self.args.uat
+                if uat:
+                    state['uat'] = uat
+                if artifacts:
+                    state['artifacts'] = artifacts
                 checkpoint('accepted')
                 return
             if action == 'integrate':
@@ -1522,7 +1640,8 @@ class Tasks:
                 state.pop('verified_head', None)
                 checkpoint(stage)
                 key = self.verification_key(self.base, argv, base_head)
-                reuse = (not getattr(self.args, 'reverify', False) and key['reusable'] and source == base_head
+                reuse = (not task.get('handoff_protocol') and not getattr(self.args, 'reverify', False)
+                         and key['reusable'] and source == base_head
                          and state.get('accept_verification') == dict(key, exit_code=0))
                 if not reuse:
                     self.verify(self.base, argv, base_head)
@@ -1548,6 +1667,8 @@ class Tasks:
                 self.verify_published(state['integrated'], default)
                 state['product_status'] = 'pushed'
             if stage != 'cleanup_pending':
+                if handoff_items and not archive_handoff.publish(self, task, state, details, grant, checkpoint):
+                    return 2
                 if exists:
                     copies = self.resumed_material(work_reader, state['material'], selected) if stage == 'submission_pending' else state['material']
                     if copied:
@@ -1565,7 +1686,8 @@ class Tasks:
                         if not grant or (knowledge['decision'] or {}).get('choice') != 'defer':
                             return 2
                 else:
-                    knowledge['status'] = 'preserved_offline' if selected else 'no_candidates'
+                    if not handoff_items:
+                        knowledge['status'] = 'preserved_offline' if selected else 'no_candidates'
                 state['preserved_material'] = self.preserved_files(reader, state['material'], selected)
                 checkpoint('cleanup_pending')
             elif exists:
@@ -1589,14 +1711,14 @@ class Tasks:
                 checkpoint('cleanup_pending')
             if not self.clean(self.base) or (exists and not self.clean(work)):
                 self.fail('정리 직전 dirty 변경을 발견해 자원을 보존합니다.')
-            if exists and self.material(work, discover_work()[1]) != state['material']:
+            if exists and observed_material(discover_work()[1]) != state['material']:
                 self.fail('정리 직전 원본 자료 변경을 발견해 작업 자원을 보존합니다.')
             self.verify_preserved(state)
             self.git(self.base, 'merge-base', '--is-ancestor', source, 'HEAD')
             print(json.dumps(dict(product=state.get('product_status'), integrated=state['integrated'],
                                   knowledge=knowledge.get('status'), submissions=knowledge['submitted']),
                              ensure_ascii=False))
-            if retain or (grant and not self.approval.cleanup_is_idle(self, task, grant)):
+            if retain or (grant and not self.approval.cleanup_is_idle(self, task, grant, resources)):
                 state['host_cleanup_ready'] = host_ready
                 checkpoint('cleanup_pending')
                 if host_ready:
@@ -1615,7 +1737,8 @@ class Tasks:
                 remote = state.get('remote_task') or {}
                 if member and remote.get('expected') and self.remote_tip(remote['ref']) not in (None, remote['expected']):
                     self.fail('원격 작업 tip이 승인 SHA에서 변경되어 보존합니다.')
-                self.remove_worktree(task, work, state, checkpoint, scoped=scoped, data=data, intended=intended)
+                self.remove_worktree(task, work, state, checkpoint, scoped=scoped, data=data, intended=intended,
+                                     check_windows_idle=bool(grant and os.name == 'nt'))
             # worktree 제거 직후 중단해도 다음 실행이 ref 삭제만 이어서 수행한다.
             ref = 'refs/heads/' + task['branch']
             actual = self.cleanup_resources(task, scoped, data)

@@ -18,9 +18,9 @@ def required(task):
                 or archive.get('state') in ('push_pending', 'submission_pending', 'cleanup_pending'))
 
 
-def host_argv(tasks):
+def host_argv(base):
     # 체크아웃 파일과 CLI 인자가 호스트 응답 출처를 선택할 수 없도록 한다.
-    raw = changes.git_result(tasks.base, 'config', '--local', '--no-includes', '--get-all', 'jalharness.approvalHost')
+    raw = changes.git_result(base, 'config', '--local', '--no-includes', '--get-all', 'jalharness.approvalHost')
     if raw.returncode or len(raw.stdout.splitlines()) != 1:
         return None
     try:
@@ -34,31 +34,50 @@ def host_argv(tasks):
 
 
 def observe_host(tasks, packet):
-    argv = host_argv(tasks)
+    return host_response(tasks.base, packet)[1]
+
+
+def host_response(base, packet):
+    argv = host_argv(base)
     if argv is None:
-        return {}
+        return 'approval_host_unconfigured', {}
     try:
-        result = subprocess.run(argv, cwd=tasks.base, input=tasks.api.encoded(packet),
-                                capture_output=True, check=True, timeout=30)
+        result = subprocess.run(argv, cwd=base, input=json.dumps(packet, ensure_ascii=False).encode('utf-8'),
+                                capture_output=True, check=True, timeout=30,
+                                env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
         response = json.loads(result.stdout)
-        return response if isinstance(response, dict) else {}
+        if isinstance(response, dict):
+            return 'awaiting_user', response
     except (ValueError, OSError, subprocess.SubprocessError):
-        return {}
+        pass
+    return 'approval_host_failed', {}
 
 
 def settings(tasks, preferred=None):
     choice = tasks.args.knowledge_decision
     paths = {key: sorted(set(getattr(tasks.args, 'persist_' + key[:-1], [])))
              for key in ('candidate_paths', 'evidence_paths')}
-    if any(paths.values()) and choice != 'persist':
+    notes = getattr(tasks.args, 'persist_note_candidates', False)
+    if (any(paths.values()) or notes) and choice != 'persist':
         tasks.fail('지속 공유를 선택한 경우에만 표시할 정책 경로를 지정하세요.')
-    if not choice and preferred:
+    coordinator = getattr(tasks.args, 'bundle_coordinator', None)
+    if not choice and not coordinator and preferred:
         return preferred
-    return dict(knowledge=choice, **paths)
+    selection = dict(knowledge=choice, **paths)
+    if notes:
+        selection['note_candidates'] = True
+    if coordinator is not None:
+        if not coordinator.strip():
+            tasks.fail('묶음 담당 코디네이터 세션을 확인하세요.')
+        selection['bundle_coordinator'] = coordinator
+    elif preferred and preferred.get('bundle_coordinator'):
+        selection['bundle_coordinator'] = preferred['bundle_coordinator']
+    return selection
 
 
 def knowledge_decision(tasks, details, selection):
-    knowledge = details['knowledge']
+    from .archive_handoff import sharing_scope
+    knowledge = sharing_scope(tasks, details)
     choice = selection['knowledge']
     pending = [item for item in knowledge['candidates'] if item['candidate_path'] not in
                knowledge['policy_approved'] and item['candidate_path'] not in knowledge['submitted']]
@@ -80,7 +99,17 @@ def knowledge_decision(tasks, details, selection):
             if '.' in proposed or not proposed <= allowed:
                 tasks.fail('최종 화면에 표시된 자료의 상위 경로만 지속 승인할 수 있습니다.')
             policy[key] = sorted(set(old.get(key, [])) | proposed)
-        if any(any(tasks.missing_directories(item, policy).values()) for item in pending):
+        if selection.get('note_candidates'):
+            if not any(knowledge['outside_policy'][item['candidate_path']].get('note_candidates') for item in pending):
+                tasks.fail('최종 화면에서 표시한 확정 노트의 공유 종류를 확인하세요.')
+            policy['note_candidates'] = True
+        if details.get('handoff_items'):
+            proposed_details = dict(details, knowledge=dict(details['knowledge'], original_policy=policy))
+            missing = set(sharing_scope(tasks, proposed_details)['outside_policy'])
+            unapproved = any(item['candidate_path'] in missing for item in pending)
+        else:
+            unapproved = any(any(tasks.missing_directories(item, policy).values()) for item in pending)
+        if unapproved:
             tasks.fail('모든 자료에 해당하는 표시 경로를 선택하거나 이번만 공유·보류를 선택하세요.')
         decision['policy'] = policy
     return decision
@@ -98,6 +127,7 @@ def merge_method(tasks, product):
 
 
 def scope(tasks, details, stage):
+    from .archive_handoff import sharing_scope
     task = details['task']
     remote = details['origin']
     target = 'refs/heads/' + details['default']
@@ -108,7 +138,11 @@ def scope(tasks, details, stage):
                if remote else [])
     if remote and (len(pushes) != 1 or pushes != fetches):
         tasks.fail('제품 원격의 읽기 및 push 대상이 일치해야 합니다.')
-    knowledge = details['knowledge']
+    knowledge = sharing_scope(tasks, details)
+    acceptance = dict(actor=task['archive']['accepted_by'],
+                      verification=task['archive']['accept_verification'], uat=details['uat'])
+    if task['archive'].get('artifacts'):
+        acceptance['artifacts'] = task['archive']['artifacts']
     return dict(task=task['task_id'], checkout=str(tasks.base), target_ref=target, remote=remote,
                 remote_name='origin' if remote else None, push_url=pushes[0] if remote else None,
                 merge_method=method, integration_role='integrate',
@@ -116,8 +150,7 @@ def scope(tasks, details, stage):
                 stages=['integrate', 'verify', 'publish'] if stage == 'integrate' else ['publish'],
                 base_sha=details['base_head'], remote_base_sha=details['remote_default_tip'],
                 head_sha=details['source'], pr=details.get('product_pr'),
-                acceptance=dict(actor=task['archive']['accepted_by'],
-                                verification=task['archive']['accept_verification'], uat=details['uat']),
+                acceptance=acceptance,
                 push_ref=target if remote and not details.get('product_pr') else None,
                 knowledge=dict(targets=knowledge['targets'], policy_sha256=details['policy_sha256'],
                                candidates=knowledge['candidates'], outside_policy=knowledge['outside_policy'],
@@ -140,6 +173,8 @@ def pending(tasks, code, **fields):
 def proposal(tasks, details, action, previous_selection=None):
     observed = scope(tasks, details, action)
     selection = settings(tasks, previous_selection)
+    if selection.get('bundle_coordinator') and not details.get('handoff_items'):
+        tasks.fail('인계할 리드 확정 노트가 있을 때 묶음 담당 세션을 지정하세요.')
     outstanding = set(observed['knowledge']['outside_policy']) - observed['knowledge']['submitted'].keys()
     if observed['knowledge']['enabled'] and outstanding and not selection['knowledge']:
         return dict(status='knowledge_selection_required', scope=observed, choices=['once', 'persist', 'defer'])
@@ -148,16 +183,13 @@ def proposal(tasks, details, action, previous_selection=None):
         return dict(status='base_ref_changed', scope=observed)
     if action == 'integrate' and not observed['pr'] and not allows_direct(tasks, observed):
         return dict(status='protected_or_unknown_target_pr_required', scope=observed)
-    if not details['uat'] or details['verification_key'] != {
-            k: v for k, v in observed['acceptance']['verification'].items() if k != 'exit_code'}:
-        return dict(status='acceptance_evidence_required', task=details['task']['task_id'])
     return dict(scope=observed, selection=selection, decision=decision)
 
 
 def observe_response(tasks, current, session, consumed):
-    if current['status'] != 'awaiting_user':
-        return None
-    reply = observe_host(tasks, dict(action='final_approval', session=session, **current))
+    status, reply = host_response(tasks.base, dict(current, action='final_approval', session=session,
+                                                  status='awaiting_user'))
+    current['status'] = status
     outcome = reply.get('decision')
     text, event = reply.get('text'), reply.get('event_id')
     if (reply.get('source') == 'human' and reply.get('session') == session
@@ -166,7 +198,9 @@ def observe_response(tasks, current, session, consumed):
             and isinstance(text, str) and text.strip() and isinstance(event, str) and event.strip()
             and event not in consumed):
         current.update(status={'approve': 'approved', 'defer': 'deferred', 'reject': 'rejected'}[outcome],
-                       receipt=dict(event_id=event, text=text, session=session, decision=outcome))
+                       receipt=dict(event_id=event, text=text, session=session, decision=outcome, **{
+                           key: reply[key] for key in ('host_message_id', 'thread_id', 'turn_id')
+                           if isinstance(reply.get(key), str)}))
         return event
     return None
 
@@ -192,10 +226,13 @@ def issue(tasks, data, task, details, action):
         task['final_approval_required'] = True
         task['final_approval'] = current
         tasks.save(data)
-    event = observe_response(tasks, current, task['coordinator'], data.get('final_approval_events', {}))
-    if event:
-        data.setdefault('final_approval_events', {})[event] = current['request_id']
-        tasks.save(data)
+    if current['status'] in ('awaiting_user', 'approval_host_unconfigured', 'approval_host_failed'):
+        before = current['status']
+        event = observe_response(tasks, current, task['coordinator'], data.get('final_approval_events', {}))
+        if event:
+            data.setdefault('final_approval_events', {})[event] = current['request_id']
+        if event or before != current['status']:
+            tasks.save(data)
     print(json.dumps(current, ensure_ascii=False, indent=2))
     return None if current['status'] == 'approved' else 2
 
@@ -218,9 +255,11 @@ def authorize_lead(tasks, task, grant):
         tasks.fail('등록된 통합 담당 리드 세션과 세대를 호스트에서 확인할 때까지 대기합니다.')
 
 
-def cleanup_is_idle(tasks, task, grant):
+def cleanup_is_idle(tasks, task, grant, worktree):
     packet = dict(action='cleanup_observe', task=task['task_id'], request_id=grant['request_id'],
                   cleanup=grant['scope']['cleanup'])
+    if worktree != packet['cleanup']['worktree']:
+        packet['current_worktree'] = worktree
     reply = observe_host(tasks, packet)
     return (reply.get('status') == 'confirmed' and reply.get('request_id') == packet['request_id']
             and reply.get('cleanup') == packet['cleanup'] and reply.get('idle') is True)
@@ -271,9 +310,9 @@ def reconcile(tasks, details, action, grant=None):
     if action == 'integrate':
         if stage != 'integrate':
             tasks.fail('현재 승인은 게시만 허용합니다.')
-        accepted = approved['acceptance']['verification']
-        if dict(details['verification_key'], exit_code=0) != accepted:
-            tasks.fail('인수할 때 사용한 검사 환경이나 명령이 바뀌었습니다.')
+        error = tasks.acceptance_error(task, Path(task['worktree']), details['source'], details['verify_command'])
+        if error:
+            tasks.fail('인수 근거 변경: ' + json.dumps(error, ensure_ascii=False))
         intent = state.get('integration_intent') or {}
         if intent.get('base') == approved['base_sha'] and current['base_sha'] == intent.get('result'):
             current['base_sha'] = approved['base_sha']
@@ -306,10 +345,12 @@ def reconcile(tasks, details, action, grant=None):
         old_cleanup, new_cleanup = approved['cleanup'], current['cleanup']
         if any(old_cleanup[key] != new_cleanup[key] for key in ('local_branch', 'retain', 'remote_delete')):
             tasks.fail('최종 승인 이후 정리 범위가 바뀌었습니다.')
-        if state['state'] != 'cleanup_pending' and old_cleanup != new_cleanup:
+        external_cleanup = (task.get('editing_released') and state.get('handoff')
+                            and not new_cleanup['worktree']['exists'])
+        if state['state'] != 'cleanup_pending' and not external_cleanup and old_cleanup != new_cleanup:
             changed = ', '.join(k for k in old_cleanup if old_cleanup[k] != new_cleanup[k])
             tasks.fail('최종 승인 이후 작업 자원이 바뀌었습니다: ' + changed)
-        if state['state'] == 'cleanup_pending':
+        if state['state'] == 'cleanup_pending' or external_cleanup:
             old_work, new_work = old_cleanup['worktree'], new_cleanup['worktree']
             if (any(entry not in old_cleanup['auxiliary'] for entry in new_cleanup['auxiliary'])
                     or any(entry not in old_work['checkouts'] for entry in new_work['checkouts']

@@ -71,6 +71,10 @@
 
 ## 작업별 코디네이터와 아카이빙 (0.6.1)
 
+신규 편집 목표는 `goal.run`의 `delivery`에서 편집 범위와 작업 모드를 등록한다. 개입형 확인 지점은 같은 목표에 실제 사용자 판정으로 남긴다. 독립 인수에서 확인한 소스 SHA, 검증 조건, UAT 판정과 지정 산출물 해시를 코디네이터의 최종 승인 범위에 연결한다.
+
+신규 goal 전달의 지식 후보는 리드가 `delivery.complete`로 확정한 노트 버전이다. `publish`에서 자료를 보존하고 지정 묶음 코디네이터가 `submission-bundle receive`로 인수하면 다음 작업이 같은 범위를 편집할 수 있다. 작업 종료는 해당 노트의 PR 영수증과 자원 정리를 확인한 뒤 기록한다. 중앙 미구성 프로젝트는 로컬 보존으로 끝낸다. 진행 중인 단일 PR과 수동 outbox 작업은 기존 기록으로 재개한다.
+
 사용자가 독립 대화의 작업 코디네이터를 명시 지정하면 설치된 `scripts/project-workflow.py task-start <base> --task <id> --worktree <path> --coordinator <session> --scope <path>`의 preview 후 `--apply --expect-plan <hash>`로 배정한다. `task-status <worktree> --json`의 공유 소유권과 guidance.root를 읽는다. 부모 소유 범위의 하위 배정에는 `--parent-task`를 쓴다. 워커 자동 승격이나 독립 작업 사이 중첩 배정은 금지한다. 기준 checkout의 ACTIVE_WORK 정본 한 개와 native 세션·자원 관리 주체를 유지하며 진행률 장부를 복제하지 않는다.
 
 신규 작업은 인수 완료 후 코디네이터가 `final-approval <base> --task <id> --actor <session>`으로 범위와 확인 ID를 준비한다. 실제 사용자 응답이 저장된 뒤 통합 리드가 승인된 기본 ref·SHA를 대조해 반영한다. 이전 버전에서 이미 승인한 작업은 당시 저장된 범위에서 미완료 단계부터 재개한다. 코디네이터는 `task-assign <base> --task <id> --actor <coordinator> --role <role> --worker <session>`으로 구현자(implement), 인수(accept), 통합(integrate), 통합 검증(verify), 게시·정리(publish)의 실행자를 프로젝트의 archive.independent_sessions 정책에 따라 배정한다. 기본 judgment_only에서는 accept에 독립 세션을 배정하고 통합·검증·게시를 코디네이터가 처리한다. 워커 시작 전 코디네이터가 `configure <project> resolve`로 모델·effort를 결정하고 호스트 또는 자체 위임 도구로 시작한다. 시작 요청값, 실제 세션 ID, 호스트에서 확인한 모델·effort를 기록하고 확인할 수 없는 값은 미확인으로 남긴다.

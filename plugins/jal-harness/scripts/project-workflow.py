@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 
@@ -1201,6 +1202,8 @@ def parse_args():
     task_start.add_argument("--coordinator", required=True)
     task_start.add_argument("--scope", action="append", required=True)
     task_start.add_argument("--parent-task")
+    task_start.add_argument("--mode", choices=("autonomous", "interactive"), default="autonomous")
+    task_start.add_argument("--checkpoint", action="append", default=[])
     resource = sub.add_parser("task-resource", help="아카이빙 시 정리할 작업 보조 자원을 등록")
     resource.add_argument("action", choices=("add",))
     resource.add_argument("target")
@@ -1233,6 +1236,8 @@ def parse_args():
     archive.add_argument("--task", required=True)
     archive.add_argument("--verify-command", required=True)
     archive.add_argument("--uat", choices=("passed", "not-required"), help="코디네이터가 확인한 사용자 인수 상태")
+    archive.add_argument("--uat-run", action="append", default=[], help="호스트에서 사용자 판정을 확인한 검사 실행 ID")
+    archive.add_argument("--artifact", action="append", default=[], help="인수 범위에 포함할 산출물 상대 경로")
     archive.add_argument("--with-task", action="append", help="같이 병합·검증할 다른 제품 PR 작업 ID")
     archive.add_argument("--reverify", action="store_true", help="동일 트리 검증도 다시 실행")
     output = archive.add_mutually_exclusive_group()
@@ -1249,6 +1254,8 @@ def parse_args():
     final.add_argument("--knowledge-decision", choices=("once", "persist", "defer"))
     final.add_argument("--persist-candidate-path", action="append", default=[])
     final.add_argument("--persist-evidence-path", action="append", default=[])
+    final.add_argument("--persist-note-candidates", action="store_true", help="리드 확정 노트 종류의 지속 공유 승인")
+    final.add_argument("--bundle-coordinator", help="확정 노트를 인수할 묶음 코디네이터 세션")
     final.add_argument("--candidate", action="append")
     final.add_argument("--retain-resources", action="store_true")
     final.add_argument("--reopen", action="store_true", help="보류·거절한 범위의 사용자 확인을 다시 준비")
@@ -1296,8 +1303,14 @@ def parse_args():
     policy = sub.add_parser("submission-policy", help="원격 후보 제출 대상과 공유 경로의 지속 승인 기록")
     policy.add_argument("project")
     policy.add_argument("--candidate", help="일회 후보 선택")
-    policy.add_argument("--candidate-path", action="append", required=True)
-    policy.add_argument("--evidence-path", action="append", required=True)
+    policy.add_argument("--candidate-path", action="append", default=[])
+    policy.add_argument("--note-candidates", action="store_true", help="리드 확정 노트 종류의 지속 승인")
+    policy.add_argument("--evidence-path", action="append", default=[])
+    bundle = sub.add_parser("submission-bundle", help="인수한 여러 프로젝트 후보를 단일 중앙 PR로 제출")
+    bundle.add_argument("central")
+    bundle.add_argument("operation", choices=("draft", "receive", "finalize", "submit", "status"))
+    bundle.add_argument("--request", required=True, type=Path)
+    bundle.add_argument("--json", action="store_true")
     submit = sub.add_parser("submit", help="승인된 후보와 근거를 원격 중앙 PR로 제출")
     submit.add_argument("project")
     submit.add_argument("--candidate", help="프로젝트 상대 후보 JSON 경로")
@@ -1396,6 +1409,9 @@ def main():
             refresh_project(args)
         elif args.command == "collect":
             collect_knowledge(args)
+        elif args.command == "submission-bundle":
+            from submission_bundle import Bundle
+            Bundle(args, SimpleNamespace(**globals())).run(args.operation)
         elif args.command in ("submission-policy", "submit", "submission-status", "submission-migrate", "submission-ref-migrate"):
             spec = importlib.util.spec_from_file_location("jal_harness_submission", PLUGIN_ROOT / "scripts/knowledge_submission.py")
             submission = importlib.util.module_from_spec(spec)

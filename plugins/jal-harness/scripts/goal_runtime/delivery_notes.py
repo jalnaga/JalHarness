@@ -37,6 +37,9 @@ def record(product, note, *, current=True):
             product["note"] = note
             latest = read(db, product["task"])
             latest["note"] = note
+            if "candidate_key" in note:
+                latest.setdefault("archive_notes", {})[note["candidate_key"]] = {
+                    key: note[key] for key in ("note_id", "version")}
             if "note_decision" in product:
                 latest["note_decision"] = product["note_decision"]
             db.execute("UPDATE deliveries SET document=? WHERE task=?", (json.dumps(latest), product["task"]))
@@ -564,13 +567,18 @@ def refresh_review(note, service):
         raise GoalError("note_not_submitted")
     row = status_record(service, note)
     try:
-        service.refresh_note_status(row, note)
+        if note.get("bundle_id"):
+            from submission_bundle import refresh_status
+            refresh_status(service, row, note)
+        else:
+            service.refresh_note_status(row, note)
     finally:
         if row.get("remote_state"):
             note.update(pr_state=row["remote_state"].lower(), pr_head_sha=row["pr_head_sha"])
-    note.update(review_status=row["review_status"], review=row["review"], promotions=row["promotions"],
-                reflection=row["reflection"], application=row["application"], status=row["status"],
-                review_checked_sha=row["review_checked_sha"])
+    note.update(review_status=row.get("review_status", row["review"]["decision"]), review=row["review"],
+                promotions=row.get("promotions", []), reflection=row.get("reflection", {"state": "unknown"}),
+                application=row.get("application", {"state": "unknown"}), status=row["status"],
+                review_checked_sha=row.get("review_checked_sha", row["pr_head_sha"]))
     note.pop("last_error", None)
 
 
@@ -584,7 +592,8 @@ def status_record(service, note):
                       candidate_path=note.get("source_path") or f".ai_planning/knowledge/notes/{note['note_id']}/candidate.json")
     result.update(pr_url=note.get("url"), pr_number=note.get("number"), head_sha=note.get("submission_commit"),
                   pr_head_sha=note.get("pr_head_sha"))
-    for key in ("review", "promotions", "reflection", "application", "review_checked_sha", "reconciliation", "resume"):
+    for key in ("review", "promotions", "reflection", "application", "review_checked_sha", "reconciliation", "resume",
+                "bundle_id", "bundle_member"):
         if key in note:
             result[key] = note[key]
     return result
@@ -612,7 +621,24 @@ def execute(product, operation, req):
     current = True
     approval = req.get("evidence_approval")
     if operation == "delivery.complete":
-        fields(req, ("goal_id", "actor", "knowledge"), ("evidence_approval",))
+        fields(req, ("goal_id", "actor", "knowledge"), ("evidence_approval", "candidate_key"))
+        controlled = archive_controls_publication(product)
+        versioned = controlled and product.get("handoff_protocol")
+        candidate_key = req.get("candidate_key", "default")
+        if not isinstance(candidate_key, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", candidate_key):
+            raise GoalError("invalid_candidate_key")
+        if "candidate_key" in req and (not versioned or req["knowledge"] is None):
+            raise GoalError("candidate_key_requires_archive_note")
+        if versioned:
+            heads = product.get("archive_notes", {})
+            selected = heads.get(candidate_key)
+            if selected:
+                note = next((version for version in versions(base, selected["note_id"])
+                             if version["version"] == selected["version"]), None)
+                if note is None:
+                    raise GoalError("note_version_not_found")
+            elif heads or candidate_key != "default":
+                note = None
         body = req["knowledge"]
         if body is None:
             save(product, note_decision="none")
@@ -638,6 +664,19 @@ def execute(product, operation, req):
                         previous_commit=previous.get("submission_commit") or previous.get("previous_commit"))
             if previous.get("number"):
                 note.update(number=previous["number"], url=previous["url"])
+        if versioned:
+            from . import archive_handoff
+            from .delivery import ensure_work
+            api, work = workflow(), ensure_work(product)
+            note["candidate_key"] = candidate_key
+            try:
+                note["archive_material"] = archive_handoff.freeze(api, work, product, note)
+            except GoalError as exc:
+                if str(exc) != "handoff_version_changed":
+                    raise
+                note.pop("archive_material")
+                note.update(version=note["version"] + 1, confirmed_at=workers.now())
+                note["archive_material"] = archive_handoff.freeze(api, work, product, note)
         product["note_decision"] = "confirmed"
         record(product, note)
     elif operation == "delivery.review_refresh":

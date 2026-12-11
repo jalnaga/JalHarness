@@ -56,13 +56,21 @@ def projection(row):
     return dict(result, product_pr=pr, pr_id=row.get("number"), completion_note=visible, note_id=note.get("note_id"))
 
 
+def registration(row):
+    from task_workflow import Tasks
+    from .knowledge import workflow
+
+    tasks = Tasks(SimpleNamespace(target=row["checkout"], command="task-status"), workflow())
+    return next((item for item in tasks.read()["tasks"] if item["task_id"] == row["task"]), {})
+
+
 def save(row, *, note_decision=None, path=None):
     with store.transaction(path or store.database_path(row["checkout"]), True) as db:
         db.execute("CREATE TABLE IF NOT EXISTS deliveries(task TEXT PRIMARY KEY,document TEXT NOT NULL)")
         saved = read(db, row["task"])
         updated = dict(row)
         if saved:
-            for key in ("note", "note_decision"):
+            for key in ("note", "note_decision", "archive_notes"):
                 if key in saved:
                     updated[key] = saved[key]
                 else:
@@ -116,6 +124,9 @@ def register(row):
     existing = tasks.read()["tasks"]
     previous = next((t for t in existing if t["task_id"] == row["task"]), None)
     if previous:
+        if (previous.get("mode", "autonomous") != row.get("mode", "autonomous")
+                or previous.get("checkpoints", []) != row.get("checkpoints", [])):
+            raise GoalError("delivery_mode_conflict")
         if (previous["coordinator"] != row["lead"] or previous["branch"] != row["feature_branch"]
                 or Path(previous["worktree"]).resolve() != Path(row["worktree"])
                 or sorted(previous["scopes"]) != sorted(row["scope"])):
@@ -127,9 +138,14 @@ def register(row):
                 if current != previous or current.get("archive") or git(ensure_work(row), "rev-parse", "HEAD") != row["base_sha"]:
                     raise GoalError("delivery_assignment_changed")
                 current["product_delivery"] = True
+                if row.get("handoff_protocol"):
+                    current["handoff_protocol"] = row["handoff_protocol"]
                 tasks.save(data)
         return
-    args = ["task-start", base, "--task", row["task"], "--coordinator", row["lead"], "--worktree", row["worktree"]]
+    args = ["task-start", base, "--task", row["task"], "--coordinator", row["lead"], "--worktree", row["worktree"],
+            "--mode", row["mode"]]
+    for checkpoint in row["checkpoints"]:
+        args.extend(["--checkpoint", checkpoint])
     for scope in row["scope"]:
         args.extend(["--scope", scope])
     preview = run_cli(base, *args)
@@ -156,7 +172,15 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
     if "plan_only" in request and type(request["plan_only"]) is not bool:
         raise GoalError("invalid_request")
     task, actor, options = request["goal_id"], request["actor"], request["delivery"]
-    fields(options, ("repository", "scope", "publish_product"), ("branch", "workflow"))
+    fields(options, ("repository", "scope", "publish_product"), ("branch", "workflow", "mode", "checkpoints"))
+    mode = options.get("mode")
+    checkpoints = options.get("checkpoints")
+    if "mode" in options and mode not in ("autonomous", "interactive"):
+        raise GoalError("invalid_delivery_mode")
+    if "checkpoints" in options and (not isinstance(checkpoints, list)
+            or not all(isinstance(key, str) and key.strip() for key in checkpoints)
+            or len(set(checkpoints)) != len(checkpoints)):
+        raise GoalError("invalid_delivery_checkpoints")
     if not isinstance(task, str) or not re.fullmatch(r"[\w][\w.-]*", task, re.ASCII):
         raise GoalError("invalid_task")
     text(actor)
@@ -177,6 +201,9 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
     with host.attempt_lock(path, "delivery:" + task, wait=True):
         with store.transaction(path, True) as db:
             row = read(db, task)
+        if row and ((mode is not None and mode != row.get("mode", "autonomous"))
+                    or (checkpoints is not None and checkpoints != row.get("checkpoints", []))):
+            raise GoalError("delivery_mode_conflict")
         if row is None:
             ownership = json.loads(run_cli(invoked, "task-status", invoked, "--json"))
             base = Path(ownership["base_checkout"]).resolve()
@@ -207,6 +234,11 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
                        worktree=str(base.parent / (base.name + "-" + suffix)), feature_branch=branch,
                        base_sha=base_sha, target_branch=target_branch, lead=actor, status="allocating", **options)
             row["single_repo"] = options.get("workflow") == "single-repo" or not options["publish_product"]
+            row["handoff_protocol"] = 1
+            row["mode"] = mode or (existing or {}).get("mode", "autonomous")
+            row["checkpoints"] = checkpoints if checkpoints is not None else (existing or {}).get("checkpoints", [])
+            if row["mode"] == "autonomous" and row["checkpoints"]:
+                raise GoalError("invalid_delivery_checkpoints")
             if existing:
                 row.update(worktree=existing["worktree"], feature_branch=existing["branch"])
                 if (existing["coordinator"] != actor or sorted(existing["scopes"]) != sorted(options["scope"])
@@ -219,12 +251,18 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
                 or str(invoked) not in (row["checkout"], row["worktree"], row.get("initial_checkout"))):
             raise GoalError("delivery_owner_conflict")
         payload = {k: v for k, v in request.items() if k not in ("delivery", "actor", "plan_only")}
+        row.setdefault("mode", "autonomous")
+        row.setdefault("checkpoints", [])
         if row["status"] == "archived":
             with store.transaction(path, False) as db:
                 state = store.current_state(db, task)
             if state.get("run_request") != payload:
                 raise GoalError("goal_request_conflict")
             return dict(state.get("run_result", {}), **projection(row))
+        if row["status"] == "active" and row.get("handoff_protocol"):
+            assigned = registration(row)
+            if assigned.get("editing_released"):
+                return dict(projection(row), status="submission_pending", handoff=assigned["archive"]["handoff"])
         if row["status"] == "allocating":
             base = Path(row["checkout"])
             if not Path(row["worktree"]).exists():
@@ -252,7 +290,10 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
                 save(row, path=path)
             raise
         with store.transaction(path, False) as db:
-            return dict(result, **projection(read(db, task) or row))
+            visible = dict(result, **projection(read(db, task) or row))
+            if result.get("status") == "waiting_user":
+                visible.update(status="waiting_user", delivery_status=row["status"])
+            return visible
 
 
 def commit(row):
@@ -303,7 +344,13 @@ def execute(checkout, operation, req):
         row = status(root, task)
         if not row:
             raise GoalError("delivery_not_found")
-        return projection(row)
+        visible = projection(row)
+        if row.get("handoff_protocol") and row["status"] != "archived":
+            assigned = registration(row)
+            archive = assigned.get("archive", {})
+            if archive.get("handoff"):
+                visible.update(handoff=archive["handoff"], editing_released=bool(assigned.get("editing_released")))
+        return visible
     path = store.database_path(root)
     with host.attempt_lock(path, "delivery:" + task, wait=True):
         row = status(root, task)
@@ -311,6 +358,12 @@ def execute(checkout, operation, req):
             raise GoalError("delivery_not_found")
         if row["lead"] != req.get("actor") or str(root) not in (row["checkout"], row["worktree"]):
             raise GoalError("delivery_owner_conflict")
+        if row["status"] == "archived" and operation in ("delivery.commit", "delivery.complete"):
+            raise GoalError("delivery_archived")
+        if row.get("handoff_protocol") and operation in ("delivery.commit", "delivery.complete"):
+            archive = registration(row).get("archive", {})
+            if archive.get("state") in ("push_pending", "submission_pending", "cleanup_pending"):
+                raise GoalError("delivery_handoff_pending")
         try:
             if operation == "delivery.commit" and str(root) == row["worktree"]:
                 return commit(row)

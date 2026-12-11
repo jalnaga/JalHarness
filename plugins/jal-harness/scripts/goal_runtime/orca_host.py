@@ -44,7 +44,10 @@ def assignment_guide(checkout, directory, assignment, *, create=False):
                                                "project_id", "role", "scope", "base_sha", "lead_id")}
     fixed.update(worktree=str(root), branch=assignment["delivery_branch"],
                  question_session=assignment.get("question_session"))
-    body = ("# JalHarness goal 작업 지시서\n\n형식 버전: 1\n모드: 자율형\n"
+    version, mode = guide_mode(assignment)
+    if version == 2:
+        fixed.update(mode=assignment.get("mode", "autonomous"), checkpoints=assignment.get("checkpoints", []))
+    body = (f"# JalHarness goal 작업 지시서\n\n형식 버전: {version}\n모드: {mode}\n"
             "질문 경로: 등록 리드에게 문의하거나 동일 시도의 blocked 보고와 근거를 반환합니다. "
             "Orca 리드 주소가 있으면 기존 inbox와 질문 메시지를 사용합니다.\n\n```json\n"
             + json.dumps(fixed, ensure_ascii=False, indent=2, sort_keys=True)
@@ -63,6 +66,14 @@ def assignment_guide(checkout, directory, assignment, *, create=False):
         else:
             raise GoalError("assignment_guide_missing")
     return body.decode("utf-8")
+
+
+def guide_mode(assignment):
+    version = assignment.get("assignment_guide_version", 1)
+    if version not in (1, 2):
+        raise GoalError("unsupported_assignment_guide_version")
+    label = "개입형" if version == 2 and assignment.get("mode") == "interactive" else "자율형"
+    return version, label
 
 
 def assignment_instruction(guide):

@@ -1,6 +1,6 @@
 {
   "name": "jal-harness",
-  "version": "0.6.12+codex.20261210000000",
+  "version": "0.6.13+codex.20261211000000",
   "description": "Connect native agent collaboration and acceptance testing with shared project knowledge.",
   "author": {
     "name": "jalnaga",
