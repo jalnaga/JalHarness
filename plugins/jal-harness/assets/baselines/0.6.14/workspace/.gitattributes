@@ -1,0 +1,5 @@
+# JalHarness 관리 지침은 snapshot 해시 검증을 위해 줄바꿈 변환 없이 바이트 그대로 둔다.
+/.agents/** -text
+/.jal-harness/** -text
+/AGENTS.md -text
+/CLAUDE.md -text

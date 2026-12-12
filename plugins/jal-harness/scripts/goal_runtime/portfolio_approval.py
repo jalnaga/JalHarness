@@ -22,6 +22,38 @@ def binding_for(state, member):
     return dict(central=state["central_id"], feature=state["feature_id"], project=member["project_id"])
 
 
+def approval_for(state, key):
+    current = state.get("final_approval", {})
+    # 현재 요청에 포함된 저장소는 승인이 끝날 때까지 이전 영수증을 사용하지 않는다.
+    if key in current.get("scope", {}).get("projects", {}):
+        return current
+    return state.get("previous_project_approvals", {}).get(key, {})
+
+
+def archive_role(phase):
+    return "publish" if phase in ("cleanup", "submit_knowledge") else phase
+
+
+def approval_entry(approval, member, checkout, stage):
+    entry = approval.get("scope", {}).get("projects", {}).get(member["project_id"], {})
+    scope = entry.get("scope", {})
+    change = member["change"]
+    stages = scope.get("stages", [])
+    if (stage in stages and scope.get("task") == member["goal_id"]
+            and scope.get("checkout") and Path(scope["checkout"]).resolve() == Path(checkout).resolve()
+            and scope.get("target_ref") == change["target_ref"]
+            and scope.get("head_sha") == member["head_sha"] == change["head_sha"]
+            and ("integrate" not in stages or scope.get("base_sha") == change["base_sha"])):
+        return entry
+
+
+def confirmed_approval(state, approval, digest):
+    receipt = approval.get("receipt", {})
+    shown = {key: approval.get(key) for key in ("scope", "selection", "decision")}
+    return (approval.get("status") == "approved" and bool(approval.get("request_id")) and receipt.get("decision") == "approve"
+            and receipt.get("session") == state["actor"] and digest(shown) == approval.get("scope_sha256"))
+
+
 def bind(state, paths):
     from task_workflow import locked
 
@@ -60,13 +92,14 @@ def prepare(state, paths, database, req):
     options = req.get("project_options", {})
     if not isinstance(options, dict) or options.keys() - products.keys():
         raise GoalError("invalid_approval_project_options")
-    grants, pending = {}, {}
+    grants, pending, unchanged = {}, {}, {}
     for member in state["members"]:
         key = member["project_id"]
-        previous = current.get("scope", {}).get("projects", {}).get(key)
+        prior = approval_for(state, key)
+        previous = prior.get("scope", {}).get("projects", {}).get(key)
         product = products[key]
         if product["merge_sha"]:
-            if product["next_stage"] != "submit_knowledge" or key not in options:
+            if not product["verified"] or product["archive_status"] != "submission_pending" or key not in options:
                 continue
             role = "publish"
         else:
@@ -98,22 +131,44 @@ def prepare(state, paths, database, req):
         archive = task.get("archive", {})
         if task.get("portfolio") != binding_for(state, member):
             raise GoalError("portfolio_task_binding_changed")
-        if (archive.get("state") != ("accepted" if role == "integrate" else "submission_pending")
-                or archive.get("source") != member["head_sha"] or not archive.get("uat")):
-            pending[key] = dict(status="acceptance_pending", lead=member["lead"], phase=archive.get("state"))
+        if archive.get("state") != ("accepted" if role == "integrate" else "submission_pending"):
+            pending[key] = tasks.stage_context(task, "accept" if role == "integrate" else "publish")
+            continue
+        if archive.get("source") != member["head_sha"] or not archive.get("uat"):
+            pending[key] = dict(tasks.stage_context(task, "accept", "acceptance_evidence_required"),
+                                expected=member["head_sha"], accepted=archive.get("source"), uat=archive.get("uat"))
             continue
         if not tasks.stage_actor(task, role, tasks.archive_policy()):
-            pending[key] = dict(status="assignment_pending", role=role, lead=member["lead"])
+            pending[key] = tasks.stage_context(task, role)
             continue
         if role == "integrate":
-            error = tasks.acceptance_error(task, Path(task["worktree"]), member["head_sha"], archive.get("verify_command"))
+            if not tasks.stage_actor(task, "accept", tasks.archive_policy()):
+                pending[key] = tasks.stage_context(task, "accept")
+                continue
+            worktree = Path(task["worktree"])
+            source = tasks.stage_head(worktree, task["branch"])
+            if not source:
+                pending[key] = tasks.stage_context(task, "accept", "worktree_changed")
+                continue
+            error = tasks.acceptance_error(task, worktree, source, archive.get("verify_command"))
             if error:
-                pending[key] = dict(status="acceptance_evidence_required", **error)
+                pending[key] = dict(tasks.stage_context(task, "accept", "acceptance_evidence_required"), **error)
                 continue
         tasks.args.stage = role
         tasks.args.verify_command = json.dumps(archive["verify_command"])
         details = tasks.archive(inspect_stage=True, inspect_final=True)
-        proposal = final_approval.proposal(tasks, details, role, (previous or {}).get("selection"))
+        proposal = None
+        if previous and prior.get("status") == "approved" and role == "integrate":
+            if final_approval.settings(tasks, previous["selection"]) == previous["selection"]:
+                try:
+                    final_approval.reconcile(tasks, details, role, dict(previous, status="approved",
+                                             receipt=prior["receipt"], scope_sha256=tasks.api.digest(previous)))
+                except tasks.api.WorkflowError:
+                    pass
+                else:
+                    proposal = previous
+        if proposal is None:
+            proposal = final_approval.proposal(tasks, details, role, (previous or {}).get("selection"))
         if "status" in proposal:
             pending[key] = proposal
         else:
@@ -122,15 +177,14 @@ def prepare(state, paths, database, req):
             if (observed["target_ref"] != change["target_ref"] or observed["head_sha"] != change["head_sha"]
                     or (role == "integrate" and observed["base_sha"] != change["base_sha"])):
                 raise GoalError("portfolio_approval_refs_changed")
-            grants[key] = proposal
+            if prior.get("status") == "approved" and proposal == previous:
+                unchanged[key] = prior
+            else:
+                grants[key] = proposal
     if pending:
         return dict(status="preparation_pending", projects=pending)
     if not grants:
         return current or dict(status="no_pending_approval")
-    # 완료된 프로젝트의 기존 영수증은 보존하고 새 확인에는 잔여 범위만 표시한다.
-    if (current.get("status") == "approved" and not req.get("reopen") and not options
-            and all(current.get("scope", {}).get("projects", {}).get(key) == value for key, value in grants.items())):
-        return current
     owner = project_task(paths[state["owner_project_id"]], state["members"][0])
     scope = dict(central=state["central_id"], feature=state["feature_id"],
                  project_order=list(grants), projects=grants)
@@ -138,6 +192,9 @@ def prepare(state, paths, database, req):
     shown = dict(scope=scope, selection=selection, decision=None)
     digest = owner.api.digest(shown)
     if current.get("scope_sha256") != digest or (req.get("reopen") and current.get("status") in ("deferred", "rejected")):
+        # 변경이 없는 저장소는 원래 묶음 영수증으로 계속 실행한다.
+        if unchanged:
+            state.setdefault("previous_project_approvals", {}).update(unchanged)
         if current.get("status") == "approved":
             for key in current["scope"]["projects"]:
                 if key not in grants and products[key]["merge_sha"]:
@@ -145,11 +202,14 @@ def prepare(state, paths, database, req):
         current = dict(status="awaiting_user", request_id=str(uuid4()), scope_sha256=digest, **shown)
         state["final_approval"] = current
         portfolio.save(database, state)
-    event = final_approval.observe_response(owner, current, state["actor"], state.get("final_approval_events", {}))
-    if event:
-        state.setdefault("final_approval_events", {})[event] = current["request_id"]
-        portfolio.save(database, state)
-    return current
+    if current["status"] in ("awaiting_user", "approval_host_unconfigured", "approval_host_failed"):
+        before = current["status"]
+        event = final_approval.observe_response(owner, current, state["actor"], state.get("final_approval_events", {}))
+        if event:
+            state.setdefault("final_approval_events", {})[event] = current["request_id"]
+        if event or before != current["status"]:
+            portfolio.save(database, state)
+    return final_approval.waiting(current, state["actor"])
 
 
 def grant_for(tasks, task, action, *, check_dependencies=True):
@@ -162,13 +222,9 @@ def grant_for(tasks, task, action, *, check_dependencies=True):
     if (not state.get("coordinated") or not member or key not in paths or Path(paths[key]).resolve() != tasks.base
             or member["goal_id"] != task["task_id"] or member["lead"] != task["coordinator"]):
         tasks.fail("포트폴리오와 작업의 등록 범위를 확인할 수 없습니다.")
-    current = state.get("final_approval", {})
-    if key not in current.get("scope", {}).get("projects", {}):
-        current = state.get("previous_project_approvals", {}).get(key, {})
-    entry = current.get("scope", {}).get("projects", {}).get(key)
-    if (not entry or current.get("status") != "approved" or current.get("receipt", {}).get("decision") != "approve"
-            or current.get("receipt", {}).get("session") != state["actor"]
-            or tasks.api.digest({k: current[k] for k in ("scope", "selection", "decision")}) != current["scope_sha256"]):
+    current = approval_for(state, key)
+    entry = approval_entry(current, member, tasks.base, action)
+    if not entry or not confirmed_approval(state, current, tasks.api.digest):
         tasks.fail("포트폴리오 최종 사용자 확인을 기다립니다.")
     products, next_key = integrate_progress(state, paths)
     if action in ("integrate", "verify") and next_key != key and not products[key]["verified"]:
@@ -207,14 +263,20 @@ def advance(state, paths, database):
     product = products[next_key]
     phase = product["next_stage"]
     if phase == "final_approval":
-        return dict(state, products=products, status="final_approval_required", project=next_key, actor=state["actor"])
-    stage = "publish" if phase in ("publish", "cleanup", "submit_knowledge") else phase
+        return dict(state, products=products, status="final_approval_required", project=next_key, actor=state["actor"],
+                    next_action=dict(operation="final-approval", actor=state["actor"], project=next_key,
+                                     feature_id=state["feature_id"], request_id=product.get("approval_request_id")))
+    stage = archive_role(phase)
     lead = tasks.stage_actor(task, stage, tasks.archive_policy()) if stage else None
-    if not lead:
-        return dict(state, products=products, status="assignment_pending", project=next_key, stage=stage)
+    if stage and not lead:
+        return dict(state, products=products, project=next_key) | tasks.stage_context(task, stage)
+    if not stage:
+        return dict(state, products=products, status="archive_state_unavailable", project=next_key,
+                    next_action=dict(operation="task-status", checkout=str(tasks.base), task=task["task_id"],
+                                     actor=task["coordinator"]))
     command = task.get("archive", {}).get("verify_command")
     if stage == "accept" or not command:
-        return dict(state, products=products, status="acceptance_pending", project=next_key, actor=lead)
+        return dict(state, products=products, project=next_key) | tasks.stage_context(task, "accept")
     grant = grant_for(tasks, task, stage, check_dependencies=False)
     if stage == "integrate":
         proof = portfolio.freshness(state, paths, capture=True)

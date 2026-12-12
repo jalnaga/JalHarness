@@ -102,13 +102,27 @@ class Submission:
         self.args, self.api = args, api
         api.no_symlink_path(Path(args.project).absolute())
         self.project, self.project_manifest = api.project_state(args.project)
-        if self.project_manifest.get("knowledge_mode") == "local":
-            self.fail("프로젝트 전용 모드에서는 중앙 제출을 사용할 수 없습니다.")
         if not api.same_git_root(self.project):
             self.fail("프로젝트의 독립 Git 루트를 확인할 수 없습니다.")
         api.no_symlink_path(self.project / ".jal-harness/project.json")
         api.no_symlink_path(self.project / POLICY)
         api.no_symlink_path(self.project / RECORDS)
+        command = getattr(args, "command", None)
+        local_discovery_allowed = ((command == "submission-status" and not args.refresh)
+                                   or (command == "submission-migrate" and not (self.project / POLICY).exists()))
+        try:
+            self.remote_targets()
+        except (api.WorkflowError, api.RESOLVER.ResolveError):
+            if not local_discovery_allowed:
+                raise
+            self.targets = dict(schema_version=1, project_id=self.project_manifest["id"],
+                                central_id=self.project_manifest["central_id"],
+                                central_remote=self.project_manifest.get("central_remote"), project_remote=None)
+
+    def remote_targets(self):
+        if self.project_manifest.get("knowledge_mode") == "local":
+            self.fail("프로젝트 전용 모드에서는 중앙 제출을 사용할 수 없습니다.")
+        api = self.api
         self.central_url = api.checked_remote(self.project_manifest.get("central_remote"))
         origin = self.git(self.project, "config", "--get-all", "remote.origin.url", check=False).stdout.splitlines()
         if len(origin) != 1 or not origin[0]:
@@ -190,9 +204,9 @@ class Submission:
         self.api.no_symlink_path(self.project / value)
         return value
 
-    def scopes(self, values):
+    def scopes(self, values, option):
         if not isinstance(values, list) or not values:
-            self.fail("공유 디렉터리 목록이 필요합니다.")
+            self.fail(f"공유 디렉터리 목록이 필요합니다. submission-policy에서 {option} <프로젝트 상대 디렉터리>를 하나 이상 지정하세요.")
         result = sorted(set(self.relative(value) for value in values))
         for relative in result:
             path = self.project / relative
@@ -205,18 +219,20 @@ class Submission:
         if type(notes) is not bool:
             self.fail("확정 노트 공유 정책은 참 또는 거짓이어야 합니다.")
         if not notes or policy.get("candidate_paths") != []:
-            self.scopes(policy.get("candidate_paths"))
+            self.scopes(policy.get("candidate_paths"), "--candidate-path")
         # 파일 참조가 없는 후보만 지속 승인하면 근거 경로에 권한을 부여할 필요가 없다.
         if policy.get("evidence_paths") != []:
-            self.scopes(policy.get("evidence_paths"))
+            self.scopes(policy.get("evidence_paths"), "--evidence-path")
 
-    def scoped(self, relative, scopes):
+    def scoped(self, relative, scopes, *, option=None):
         path = PurePosixPath(self.relative(relative))
         if not any(path.is_relative_to(PurePosixPath(scope)) and str(path) != scope for scope in scopes):
+            if not scopes and option:
+                self.fail(f"지속 승인 경로 밖의 자료입니다: {relative}. submission-policy에서 {option} <프로젝트 상대 디렉터리>를 지정해 공유 범위를 검토하세요.")
             self.fail(f"지속 승인 경로 밖의 자료입니다: {relative}")
         return self.project / relative
 
-    def discovery(self, policy, *, allow_changed=False):
+    def discovery(self, policy, *, allow_changed=False, selected_paths=None):
         path = self.project / DISCOVERY
         self.api.no_symlink_path(path)
         if not path.exists():
@@ -229,8 +245,13 @@ class Submission:
             if not isinstance(entry, dict):
                 self.fail("탐색 근거 항목 형식이 올바르지 않습니다.")
             relative = entry.get("path")
-            path = self.scoped(relative, policy["candidate_paths"])
-            self.scoped(relative, policy["evidence_paths"])
+            if selected_paths is not None and (not isinstance(relative, str) or relative not in selected_paths):
+                continue
+            if policy is None:
+                path = self.project / self.relative(relative)
+            else:
+                path = self.scoped(relative, policy["candidate_paths"])
+                self.scoped(relative, policy["evidence_paths"])
             if relative in result or not path.is_file() or not re.fullmatch(r"[a-f0-9]{64}", str(entry.get("sha256", ""))):
                 self.fail(f"탐색 근거 형식이 올바르지 않습니다: {relative}")
             actual = sha(path.read_bytes())
@@ -251,10 +272,13 @@ class Submission:
             root = self.project / scope
             self.api.no_symlink_path(root)
             for path in root.rglob("*.json") if root.exists() else []:
-                if not path.is_relative_to(root / "evidence"):
+                if not self.evidence_path(path.relative_to(self.project).as_posix()):
                     self.api.no_symlink_path(path)
                     paths.add(path)
         return sorted(paths)
+
+    def evidence_path(self, relative):
+        return any(part.casefold() == "evidence" for part in PurePosixPath(relative).parts[:-1])
 
     def candidate(self, relative, policy=None, *, archive=None):
         # 아카이빙의 로컬 발견은 정책 밖 후보도 읽는다. 게시 권한은 별도로 판정한다.
@@ -282,7 +306,7 @@ class Submission:
         blobs, files = {relative: data}, {}
         for entry in evidence:
             source = (self.project / self.relative(entry["path"]) if policy is None
-                      else self.scoped(entry["path"], policy["evidence_paths"]))
+                      else self.scoped(entry["path"], policy["evidence_paths"], option="--evidence-path"))
             value = source.read_bytes()
             blobs[entry["path"]] = value
             files[entry["path"]] = {"path": entry["path"], "sha256": sha(value)}
@@ -312,8 +336,8 @@ class Submission:
     def policy(self):
         notes = getattr(self.args, "note_candidates", False)
         paths = self.args.candidate_path
-        proposed = dict(self.targets, candidate_paths=self.scopes(paths) if paths or not notes else [],
-                        evidence_paths=self.scopes(self.args.evidence_path) if self.args.evidence_path else [])
+        proposed = dict(self.targets, candidate_paths=self.scopes(paths, "--candidate-path") if paths or not notes else [],
+                        evidence_paths=self.scopes(self.args.evidence_path, "--evidence-path") if self.args.evidence_path else [])
         if notes:
             proposed["note_candidates"] = True
         existing = self.project / POLICY
@@ -803,28 +827,134 @@ class Submission:
         if not target.is_file() or target.read_bytes() != data:
             self.fail("archive 원본 바이트를 확인할 수 없습니다.")
 
-    def migrate(self):
-        policy = self.load_policy()
-        exclusions = self.discovery(policy, allow_changed=True)
-        paths = self.candidate_paths(policy)
-        plausible = []
+    def discovery_tasks(self):
+        common = self.api.RESOLVER.git_common_dir(self.project)
+        if not (common / "jal-harness-task-ownership.json").exists():
+            return {}
+        args = SimpleNamespace(target=self.project, command="submission-status")
+        tasks = self.api.task_workflow_module().Tasks(args, self.api)
+        return {row["task_id"].casefold() if os.name == "nt" else row["task_id"]: row["task_id"]
+                for row in tasks.read()["tasks"]}
+
+    def outbox_owner(self, relative, tasks):
+        parts = PurePosixPath(relative).parts[len(PurePosixPath(OUTBOX).parts):]
+        if not relative.startswith(OUTBOX + "/") or len(parts) < 2:
+            return None
+        return tasks.get(parts[0].casefold() if os.name == "nt" else parts[0])
+
+    def discovery_inventory(self, paths, tasks, referenced, ambiguous=()):
+        """로컬 자료의 귀속·분류와 보존 이유를 원본 해시와 함께 표시한다."""
+        rows = []
+        outbox = self.project / OUTBOX
+        self.api.no_symlink_path(outbox)
+        for path in sorted(set(paths) | set(outbox.rglob("*"))):
+            relative = path.relative_to(self.project).as_posix()
+            try:
+                self.api.no_symlink_path(path)
+            except self.api.WorkflowError:
+                rows.append(dict(path=relative, owner=self.outbox_owner(relative, tasks),
+                                 classification="redirected", reason="리디렉션 경로의 자료는 열지 않고 보존합니다."))
+                continue
+            if not path.is_file() or relative == OUTBOX + "/.gitkeep":
+                continue
+            owner = self.outbox_owner(relative, tasks)
+            if relative in referenced:
+                kind, reason = "shared_evidence", "후보가 참조하는 공유 근거이므로 보존합니다."
+            elif self.evidence_path(relative):
+                kind, reason = "evidence", "근거 디렉터리의 자료이므로 후보 탐색에서 건너뛰고 보존합니다."
+            elif path.suffix.lower() == ".json" and relative not in ambiguous:
+                is_root = path.parent == outbox
+                kind = "task_candidate" if owner else "legacy_candidate" if is_root else "unassigned_candidate"
+                reason = ("등록 작업의 후보 경로입니다." if owner else
+                          "등록 작업 귀속을 확인할 수 없습니다. 명시 선택이나 이관 검토 전까지 보존합니다.")
+            else:
+                kind, reason = "unclassified", "후보 또는 근거로 귀속할 수 없어 보존합니다."
+            rows.append(dict(path=relative, owner=owner, classification=kind, reason=reason,
+                             sha256=sha(path.read_bytes())))
+        return rows
+
+    def discovery_objects(self, paths):
+        """후보 형식으로 표시된 JSON과 나머지 읽을 수 있는 JSON을 나눈다."""
+        candidates, ambiguous = {}, set()
         for path in paths:
+            relative = path.relative_to(self.project).as_posix()
             try:
                 value = json.loads(path.read_bytes())
             except (ValueError, UnicodeError):
                 continue
             if isinstance(value, dict) and ("schema_version" in value or "project_id" in value):
-                plausible.append(path.relative_to(self.project).as_posix())
+                candidates[relative] = value
+            else:
+                ambiguous.add(relative)
+        return candidates, ambiguous
+
+    def local_discovery(self):
+        policy = self.load_policy() if (self.project / POLICY).exists() else {"candidate_paths": []}
+        paths = self.candidate_paths(dict(candidate_paths=sorted(set(policy["candidate_paths"]) | {OUTBOX})))
+        candidates, ambiguous = self.discovery_objects(paths)
+        references = set()
+        for item in candidates.values():
+            evidence = item.get("evidence")
+            if isinstance(evidence, dict):
+                if isinstance(evidence.get("archive"), str):
+                    references.add(evidence["archive"])
+                if isinstance(evidence.get("references"), list):
+                    references.update(ref["value"] for ref in evidence["references"] if isinstance(ref, dict)
+                                      and ref.get("type") == "file" and isinstance(ref.get("value"), str))
+        return self.discovery_inventory(paths, self.discovery_tasks(), references, ambiguous)
+
+    def preserve_discovery(self, inventory, metadata):
+        """귀속이 불분명한 자료의 분류만 프로젝트 안에 기록한다."""
+        preserved = [row for row in inventory if row["classification"] in
+                     ("unassigned_candidate", "unclassified", "redirected") or
+                     row["classification"] == "evidence" and row["owner"] is None]
+        if preserved:
+            metadata["preserved"] = preserved
+        return metadata
+
+    def migrate_local_discovery(self):
+        path = self.project / DISCOVERY
+        self.api.no_symlink_path(path)
+        existing = self.api.read_json(path) if path.exists() else {"schema_version": 1, "evidence_files": []}
+        if existing.get("schema_version") != 1 or not isinstance(existing.get("evidence_files"), list):
+            self.fail("탐색 메타데이터 형식이 올바르지 않습니다.")
+        inventory = self.local_discovery()
+        metadata = self.preserve_discovery(inventory, {"schema_version": 1, "evidence_files": existing["evidence_files"]})
+        details = {"local_discovery": inventory, "discovery": metadata, "discovery_sha256": self.file_hash(DISCOVERY),
+                   "reason": "공유 정책이 없어 구기록 검증은 보류하고 로컬 탐색 분류만 검토합니다."}
+        plan = self.api.preview("submission-migrate", details)
+        if self.api.require_apply(self.args, plan) and metadata != existing:
+            self.api.atomic_write(path, self.api.encoded(metadata))
+
+    def migrate(self):
+        if not (self.project / POLICY).exists():
+            return self.migrate_local_discovery()
+        policy = self.load_policy()
+        exclusions = self.discovery(policy, allow_changed=True)
+        paths = self.candidate_paths(policy)
+        relative_paths = {path.relative_to(self.project).as_posix() for path in paths}
+        plausible, ambiguous = self.discovery_objects(paths)
+        tasks = self.discovery_tasks()
+        preserved = {relative for relative in ambiguous if self.outbox_owner(relative, tasks) is None}
+        preserved.update(relative for relative in relative_paths
+                         if relative.startswith(OUTBOX + "/") and str(PurePosixPath(relative).parent) != OUTBOX
+                         and self.outbox_owner(relative, tasks) is None)
+        referenced = set(exclusions)
         for relative in plausible:
-            candidate = self.candidate(relative, policy)
+            try:
+                candidate = self.candidate(relative, policy)
+            except (self.api.WorkflowError, self.api.RESOLVER.ResolveError, OSError, ValueError):
+                if relative in preserved:
+                    continue
+                raise
             for entry in candidate["evidence_files"]:
-                source = self.project / entry["path"]
-                if source in paths:
+                referenced.add(entry["path"])
+                if entry["path"] in relative_paths:
                     if entry["path"] in plausible:
                         self.fail(f"후보와 근거의 분류가 모호합니다: {entry['path']}")
                     self.scoped(entry["path"], policy["candidate_paths"])
                     exclusions[entry["path"]] = entry["sha256"]
-        candidates = self.candidates(policy, excluded=exclusions)
+        candidates = self.candidates(policy, excluded=set(exclusions) | preserved)
         receipts = {record["candidate_sha256"]: (path, record) for path, record in self.records()}
         known = {c["candidate_sha256"] for c in candidates}
         for digest, (_, saved) in receipts.items():
@@ -856,16 +986,19 @@ class Submission:
                     recovered.append((candidate, path, record))
             except (self.api.WorkflowError, self.api.RESOLVER.ResolveError, OSError, ValueError) as error:
                 errors.append(str(error))
-        metadata = {"schema_version": 1, "evidence_files": [{"path": p, "sha256": exclusions[p]} for p in sorted(exclusions)]}
+        inventory = self.discovery_inventory(paths, tasks, referenced, ambiguous)
+        metadata = self.preserve_discovery(inventory, {
+            "schema_version": 1, "evidence_files": [{"path": p, "sha256": exclusions[p]} for p in sorted(exclusions)]})
         details = {"policy": policy, "policy_sha256": self.file_hash(POLICY),
                    "project_manifest_sha256": self.file_hash(".jal-harness/project.json"),
                    "discovery_sha256": self.file_hash(DISCOVERY), "discovery": metadata,
                    "candidates": self.public(candidates),
+                   "local_discovery": inventory,
                    "records": {p.relative_to(self.project).as_posix(): sha(p.read_bytes()) for p, _ in receipts.values()},
                    "archive": [r for _, _, r in recovered], "errors": errors}
         plan = self.api.preview("submission-migrate", details)
         if self.api.require_apply(self.args, plan):
-            if exclusions:
+            if exclusions or metadata.get("preserved") or (self.project / DISCOVERY).exists():
                 self.api.atomic_write(self.project / DISCOVERY, self.api.encoded(metadata))
             for candidate, path, record in recovered:
                 try:
@@ -1213,7 +1346,13 @@ class Submission:
                 except (self.api.WorkflowError, self.api.RESOLVER.ResolveError, OSError, ValueError, TypeError, KeyError) as error:
                     record.update(last_error=str(error), review_status="unconfirmed")
             results.append(record)
-        print(json.dumps({"schema_version": 1, "candidates": results}, ensure_ascii=False, indent=2))
+        output = {"schema_version": 1, "candidates": results}
+        try:
+            if inventory := self.local_discovery():
+                output["local_discovery"] = inventory
+        except (self.api.WorkflowError, self.api.RESOLVER.ResolveError, OSError, ValueError) as error:
+            output["local_discovery_error"] = str(error)
+        print(json.dumps(output, ensure_ascii=False, indent=2))
 
     def publish(self, candidate, approved_files=None):
         bases = self.preflight()

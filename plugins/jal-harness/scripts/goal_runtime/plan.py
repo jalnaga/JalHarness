@@ -7,6 +7,10 @@ import json
 class GoalError(ValueError):
     """CLI 응답으로 전달할 도메인 오류 코드."""
 
+    def __init__(self, code, **details):
+        super().__init__(code)
+        self.details = details
+
 
 DELIVERY_TEST_ROLES = ("tester", "test")
 DELIVERY_PLAN_HOSTS = ("claude", "codex", "orca")
@@ -40,12 +44,17 @@ def validate_delivery_plan(tasks, edges):
 
 def fields(value, required, optional=(), *, location=None):
     if not isinstance(value, dict):
-        raise GoalError("invalid_request" if location is None else f"expected_object:{location}")
-    if not set(required) <= value.keys() <= set(required).union(optional):
         if location is None:
-            raise GoalError("invalid_request")
+            raise GoalError("invalid_request", expected="필드 이름과 값이 있는 JSON 객체",
+                            correction="요청을 연산의 필드에 맞는 JSON 객체로 전달하세요.")
+        raise GoalError(f"expected_object:{location}")
+    if not set(required) <= value.keys() <= set(required).union(optional):
         extra = sorted(value.keys() - set(required) - set(optional))
         missing = sorted(set(required) - value.keys())
+        if location is None:
+            raise GoalError("invalid_request", missing_fields=missing, unexpected_fields=extra,
+                            expected="연산에 필요한 필수 필드와 지원하는 선택 필드",
+                            correction="연산의 --help에서 필수 필드와 타입을 확인하세요.")
         raise GoalError(f"invalid_plan_fields:{location}:unexpected={json.dumps(extra)[:240]}, missing={json.dumps(missing)}")
 
 

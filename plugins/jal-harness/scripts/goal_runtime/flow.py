@@ -74,7 +74,7 @@ def prepare_units(checkout, path, state, current, planned, approvals):
         raise GoalError("unknown_pr_unit")
     for unit, tasks in groups.items():
         if any(current.get(t["task_id"], {}).get("status") != "completed" or
-               workers.pending_notes(state, t["task_id"]) for t in tasks):
+               workers.pending_notices(state, t["task_id"]) for t in tasks):
             continue
         item = state.get("review_units", {}).get(unit)
         approval = grants.get(unit)
@@ -95,7 +95,7 @@ def prepare_units(checkout, path, state, current, planned, approvals):
             latest = store.current_state(db, state["goal_id"])
             workers.require_lead(latest, dict(actor="lead", lead_generation=1))
             if latest["revision"] != state["revision"] or any(
-                    workers.pending_notes(latest, t["task_id"]) for t in tasks):
+                    workers.pending_notices(latest, t["task_id"]) for t in tasks):
                 raise GoalError("review_state_changed")
             kind = "change.prepared"
             if approval:
@@ -119,8 +119,22 @@ def prepare_units(checkout, path, state, current, planned, approvals):
         state["decisions"] = latest["decisions"]
 
 
+def review_wait(state, review_ids):
+    selected = set(review_ids)
+    reviews = [dict(review_id=item["review_id"], head_sha=item["head_sha"], status=item["status"],
+                    pending_notices=project_review.missing_notices(state, item))
+               for item in state.get("review_units", {}).values() if item["review_id"] in selected]
+    next_action = "review.checkout" if any(r["status"] != "approved" for r in reviews) else "review.apply"
+    if any(r["pending_notices"] for r in reviews):
+        next_action = "review.notice"
+    return dict(goal_id=state["goal_id"], status="waiting_review", code="local_review_required", reviews=reviews,
+                lead=state["lead"], lead_generation=state["lead_generation"], last_sequence=state["cursor"],
+                checkout=state.get("delivery_worktree"), next_action=next_action,
+                resume=dict(operation="goal.run", goal_id=state["goal_id"], reuse_request=True))
+
+
 def run(checkout, request, on_goal_created=None, *, delivery=None, plan_only=False, path=None):
-    if "delivery" in request:
+    if isinstance(request, dict) and "delivery" in request:
         from .delivery import run as deliver
         return deliver(checkout, request, on_goal_created)
     fields(request, ("goal_id", "request"), ("model", "effort", "draft_approvals"))
@@ -393,14 +407,19 @@ def drive(checkout, path, goal, request, on_goal_created, delivery=None, plan_on
         if not rechecks and all(current.get(t["task_id"], {}).get("status") == "completed" for t in planned):
             if single_repo:
                 unhandled = [t for t in planned if workers.pending_notices(state, t["task_id"])]
+                reviews = state.get("review_units", {})
                 if any(project_review.queue_notice_review(path, goal, t["task_id"], current[t["task_id"]]["attempt_id"])
-                       for t in unhandled):
+                       for t in unhandled if current[t["task_id"]]["attempt_id"] not in reviews):
                     continue
                 if unhandled:
+                    pending = [reviews[current[t["task_id"]]["attempt_id"]]["review_id"] for t in unhandled
+                               if current[t["task_id"]]["attempt_id"] in reviews]
+                    if pending:
+                        return review_wait(state, pending)
                     raise GoalError("required_notice_pending")
                 final_review = project_review.combined_review(path, checkout, goal)
                 if final_review and final_review["status"] != "applied":
-                    raise GoalError("local_review_required:" + final_review["review_id"])
+                    return review_wait(snapshot(), [final_review["review_id"]])
                 state = snapshot()
             break
         with store.transaction(path, False) as db:
@@ -590,7 +609,6 @@ def drive(checkout, path, goal, request, on_goal_created, delivery=None, plan_on
                 latest = snapshot()
                 if not project_review.review_ready(latest, observed_attempt):
                     waiting_reviews.append(item["review_id"])
-                    advanced |= project_review.queue_notice_review(path, goal, attempt["task_id"], aid)
                     continue
             elif delivery and attempt["scope"]:
                 from .delivery import commit, ensure_work, git
@@ -636,12 +654,12 @@ def drive(checkout, path, goal, request, on_goal_created, delivery=None, plan_on
             latest = snapshot()
             if single_repo and not any(workers.holds_resources(a) for a in workers.latest(latest).values()):
                 if waiting_reviews:
-                    raise GoalError("local_review_required:" + ",".join(waiting_reviews))
+                    return review_wait(latest, waiting_reviews)
                 if latest.get("additional_leads") and any(not current.get(t["task_id"]) and any(
                         workers.overlaps(t["scope"], l["scope"]) for l in latest["additional_leads"].values()) for t in planned):
                     raise GoalError("additional_lead_review_required")
             if free and not any(a["status"] == "assigned" for a in current.values()) and any(
-                    workers.blocking_notes(state, k) for k in current):
+                    workers.pending_notices(state, k) for k in current):
                 raise GoalError("unresolved_notes")
             time.sleep(1)
     if state.get("initial_source") and not state["scope"]:
@@ -661,8 +679,7 @@ def drive(checkout, path, goal, request, on_goal_created, delivery=None, plan_on
             raise GoalError("source_state_changed")
     if any(d["status"] == "pending" for d in state["decisions"]):
         raise GoalError("unresolved_decisions")
-    if any(r["status"] != "resolved" for n in state["notes"] if not n.get("notice") or n.get("required")
-           for r in n["recipients"]):
+    if any(workers.pending_notices(state, t["task_id"]) for t in planned):
         raise GoalError("unresolved_notes")
     if delivery and delivery.get("checkpoints"):
         from . import validation

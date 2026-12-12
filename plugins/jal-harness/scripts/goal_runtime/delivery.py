@@ -94,6 +94,20 @@ def remote_identity(checkout, publishing):
     return repository(address)
 
 
+def check_repository(checkout, publishing, provided):
+    expected = "GitHub owner/repo" if publishing else "GitHub owner/repo 또는 로컬 origin 경로"
+    try:
+        identity = remote_identity(checkout, publishing)
+    except GoalError as exc:
+        if str(exc) != "wrong_repository":
+            raise
+        raise GoalError("wrong_repository", field="delivery.repository", expected=expected,
+                        correction="지원되는 origin과 그 저장소 식별자를 확인하세요.") from exc
+    if identity != provided:
+        raise GoalError("wrong_repository", field="delivery.repository", expected=expected,
+                        correction="origin의 저장소 식별자를 그대로 입력하세요.", example=identity)
+
+
 def target_base(base, options):
     if "origin" not in git(base, "remote").splitlines():
         if options["publish_product"]:
@@ -102,8 +116,7 @@ def target_base(base, options):
         if not ref.startswith("refs/heads/") or ref.startswith("refs/heads/feature/"):
             raise GoalError("local_default_unknown")
         return ref.removeprefix("refs/heads/"), git(base, "rev-parse", ref)
-    if remote_identity(base, options["publish_product"]) != options["repository"]:
-        raise GoalError("wrong_repository")
+    check_repository(base, options["publish_product"], options["repository"])
     refs = git(base, "ls-remote", "--symref", "origin", "HEAD")
     target = re.fullmatch(r"ref: refs/heads/([^\s]+)\s+HEAD\s+([a-f0-9]{40,64})\s+HEAD", refs)
     if not target:
@@ -184,7 +197,11 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
     if not isinstance(task, str) or not re.fullmatch(r"[\w][\w.-]*", task, re.ASCII):
         raise GoalError("invalid_task")
     text(actor)
-    text(options["repository"])
+    try:
+        text(options["repository"])
+    except GoalError as exc:
+        raise GoalError("invalid_request", field="delivery.repository", expected="비어 있지 않은 저장소 식별자 문자열",
+                        correction="origin에 맞는 GitHub owner/repo 또는 로컬 프로젝트 식별자를 입력하세요.") from exc
     if "workflow" in options and options["workflow"] != "single-repo":
         raise GoalError("invalid_delivery_workflow")
     branch = options.get("branch", "feature/" + task)
@@ -290,10 +307,14 @@ def run(checkout, request, on_goal_created=None, *, prepare_only=False):
                 save(row, path=path)
             raise
         with store.transaction(path, False) as db:
-            visible = dict(result, **projection(read(db, task) or row))
-            if result.get("status") == "waiting_user":
-                visible.update(status="waiting_user", delivery_status=row["status"])
-            return visible
+            saved = read(db, task) or row
+        if (saved.get("last_error") or "").startswith("local_review_required:"):
+            saved.pop("last_error")
+            save(saved, path=path)
+        visible = dict(result, **projection(saved))
+        if result.get("status") in ("waiting_user", "waiting_review"):
+            visible.update(status=result["status"], delivery_status=saved["status"])
+        return visible
 
 
 def commit(row):
@@ -306,9 +327,8 @@ def commit(row):
     git(work, "merge-base", "--is-ancestor", row["base_sha"], sha)
     if sha == row["base_sha"]:
         raise GoalError("empty_product_change")
-    if ((row["publish_product"] or "origin" in git(work, "remote").splitlines()) and
-            remote_identity(work, row["publish_product"]) != row["repository"]):
-        raise GoalError("wrong_repository")
+    if row["publish_product"] or "origin" in git(work, "remote").splitlines():
+        check_repository(work, row["publish_product"], row["repository"])
     row["local_head_sha"] = sha
     if not row["publish_product"]:
         row.update(publication_approval_required=True, head_sha=sha)

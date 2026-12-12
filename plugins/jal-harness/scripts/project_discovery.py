@@ -404,6 +404,29 @@ def catalog(resolver, requested, refresh, *, checkout=None, include_policies=Tru
                               central_sha=sha, relationships=relationships, relationship_error=relationship_error)
 
 
+def shareable_origin(project, resolver):
+    urls = (git(project, "config", "--get-all", "remote.origin.url") or "").splitlines()
+    if len(urls) != 1:
+        return None
+    try:
+        if resolver.remote_parts(urls[0])[0] != "file":
+            return resolver.checked_remote(urls[0])
+    except resolver.ResolveError:
+        return None
+
+
+def registration_status(project_id, remote, existing):
+    action = ["project-register", "--project", project_id]
+    if remote is None:
+        return dict(state="deferred", reason="공유 가능한 origin 원격 URL이 없어 중앙 등록을 보류합니다.",
+                    resume_condition="공유 가능한 origin 원격을 설정한 뒤 같은 프로젝트 ID로 등록을 재개하세요.",
+                    resume=action)
+    previous_remote = existing.get("remote") if existing else None
+    if previous_remote and previous_remote != remote:
+        return dict(state="conflict", reason=f"중앙 프로젝트 ID {project_id!r} 충돌입니다. 다른 원격에 이미 등록되어 있습니다.")
+    return dict(state="registered" if previous_remote else "ready", resume=action)
+
+
 def register(args, api, cache, project, row, central, central_remote):
     registry_path = cache / REGISTRY
     def prepare():
@@ -415,10 +438,10 @@ def register(args, api, cache, project, row, central, central_remote):
             raise ValueError("프로젝트와 중앙 연결이 다릅니다.")
         registry = read(registry_path)
         resolver = api["RESOLVER"]
-        address = git(project, "config", "--get-all", "remote.origin.url")
-        if not address or resolver.remote_parts(address)[0] == "file":
-            raise ValueError("공유 가능한 프로젝트 원격 URL이 필요합니다.")
-        remote = resolver.checked_remote(address)
+        remote = shareable_origin(project, resolver)
+        if remote is None:
+            print(json.dumps(registration_status(pid, remote, None), ensure_ascii=False))
+            return
         entry = dict(path="repos/" + pid, domains=sorted(manifest["domains"]), remote=remote)
         projects = registry["projects"]
         existing = projects.get(pid)
@@ -426,7 +449,7 @@ def register(args, api, cache, project, row, central, central_remote):
             if (not isinstance(existing, dict) or not isinstance(existing.get("domains"), list)
                     or sorted(existing["domains"]) != entry["domains"]
                     or not existing.get("remote") or resolver.checked_remote(existing["remote"]) != remote):
-                raise ValueError("기존 팀 등록과 충돌합니다.")
+                raise ValueError(f"중앙 프로젝트 ID {pid!r}의 기존 팀 등록과 충돌합니다. 등록된 원격·도메인을 확인하거나 다른 --id로 연결된 프로젝트를 지정하세요.")
         # 같은 등록을 다시 적용해도 해시를 유지하며 기존 항목의 선택 필드를 보존한다.
         before = dict(registry, projects={key: value for key, value in projects.items() if key != pid})
         details = dict(project=pid, central=central, file=REGISTRY, checkout=str(cache),

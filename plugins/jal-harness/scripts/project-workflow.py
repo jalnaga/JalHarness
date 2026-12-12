@@ -231,11 +231,13 @@ def attributes_warning(inRoot, inTemplate):
         print(f"[WARN] .gitattributes에 JalHarness 줄바꿈 규칙이 없습니다: {', '.join(missing)} (update-project.py로 보완)")
 
 
-def preview(inOperation, inDetails):
+def preview(inOperation, inDetails, *, inIdentity=None):
     plan = {"operation": inOperation, "details": inDetails}
+    identity = plan if inIdentity is None else {"operation": inOperation, "details": inIdentity}
+    token = digest(identity)
     print(json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True))
-    print(f"PLAN_SHA256={digest(plan)}")
-    return digest(plan)
+    print(f"PLAN_SHA256={token}")
+    return token
 
 
 def require_apply(inArgs, inDigest):
@@ -368,6 +370,13 @@ def discovery_module():
     return module
 
 
+def task_workflow_module():
+    spec = importlib.util.spec_from_file_location("jal_harness_task_workflow", PLUGIN_ROOT / "scripts/task_workflow.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def connection_command(inArgs):
     if inArgs.command == "init" and inArgs.knowledge_mode == "local":
         if inArgs.central or inArgs.central_remote:
@@ -395,14 +404,25 @@ def push_notice(inCentral):
         print(f"[안내] 중앙 projects.json이 바뀌었습니다. 원격 중앙에 반영하려면 별도 승인 후 {inCentral}에서 commit·push하세요.")
 
 
+def default_project_id(inName, inExplicit):
+    if inExplicit is not None:
+        if PROJECT_ID.fullmatch(inExplicit):
+            return inExplicit
+        raise WorkflowError("--id는 소문자로 시작하고 소문자·숫자·하이픈만 사용해야 합니다.")
+    if PROJECT_ID.fullmatch(inName):
+        return inName
+    result = re.sub(r"[^a-z0-9]+", "-", inName.casefold()).strip("-")
+    if result:
+        return result if result[0].isalpha() else "project-" + result
+    raise WorkflowError(f"저장소 이름 {inName!r}에서 프로젝트 ID를 만들 수 없습니다. --id <소문자-ID>를 지정하세요.")
+
+
 def init_project(inArgs, inConnection):
     requested = Path(inArgs.target).expanduser().absolute()
     target = requested.parent.resolve() / requested.name
     if target.exists() or target.is_symlink():
         raise WorkflowError(f"새 프로젝트 경로가 이미 있습니다: {target}")
-    if not PROJECT_ID.fullmatch(inArgs.id or target.name):
-        raise WorkflowError("프로젝트 식별자는 소문자로 시작하고 소문자·숫자·하이픈만 사용할 수 있습니다.")
-    project_id = inArgs.id or target.name
+    project_id = default_project_id(target.name, inArgs.id)
     domains = sorted(set(inArgs.domain or []))
     if any(not PROJECT_ID.fullmatch(domain) for domain in domains):
         raise WorkflowError("프로젝트 도메인 식별자가 올바르지 않습니다.")
@@ -416,6 +436,8 @@ def init_project(inArgs, inConnection):
         if target.parent.name == "repos" and (target.parent.parent / ".jal-harness/central.json").is_file() and target.parent.parent.resolve() != central:
             raise WorkflowError("프로젝트 경로의 중앙과 지정한 중앙이 다릅니다.")
         entry = registry["projects"].get(project_id)
+        if entry and entry.get("remote") and inArgs.id is None:
+            raise WorkflowError(f"중앙 프로젝트 ID {project_id!r} 충돌입니다. 새 프로젝트에 다른 --id를 지정하세요.")
         if entry and entry["domains"] != domains:
             raise WorkflowError("중앙 등록부와 요청한 프로젝트 도메인이 다릅니다.")
         files, snapshot = snapshot_data(inConnection.source, marker["id"], domains)
@@ -439,6 +461,8 @@ def init_project(inArgs, inConnection):
         "connection": str(target / ".git/jal-harness-central") if inConnection else None,
     }
     details["requested_note_policy"] = getattr(inArgs, "note_policy", None)
+    if remote:
+        details["registration"] = discovery_module().registration_status(project_id, None, entry)
     plan = preview("init-project", details)
     if not require_apply(inArgs, plan):
         return
@@ -514,7 +538,7 @@ def link_project(inArgs, inConnection):
         first_snapshot = snapshot_data(inConnection.source, marker["id"], manifest["domains"], project)
     details = {
         "snapshot": first_snapshot[1] if first_snapshot else None,
-        "project": str(project), "central": str(central), "connection": str(connection),
+        "project": str(project), "project_id": manifest["id"], "central": str(central), "connection": str(connection),
         "previous_connection": previous, "registry_path": str(registry_path),
         "register": register, "relocate": relocate, "central_id": marker["id"],
         "registered_before": str(registered) if registered else None,
@@ -530,6 +554,10 @@ def link_project(inArgs, inConnection):
     if not inArgs.apply:
         attributes_notice(project, attribute_rules, written)
     details["requested_note_policy"] = getattr(inArgs, "note_policy", None)
+    if remote:
+        discovery = discovery_module()
+        address = discovery.shareable_origin(project, RESOLVER)
+        details["registration"] = discovery.registration_status(manifest["id"], address, entry)
     plan = preview("link-project", details)
     if not require_apply(inArgs, plan):
         return
@@ -579,19 +607,24 @@ def adopt_project(inArgs, inConnection):
     project = Path(inArgs.project).resolve()
     if not project.is_dir() or not same_git_root(project):
         raise WorkflowError("기존 프로젝트의 독립 Git 루트를 지정하세요.")
-    project_id = inArgs.id or project.name
-    if not PROJECT_ID.fullmatch(project_id):
-        raise WorkflowError("프로젝트 식별자는 소문자로 시작하고 소문자·숫자·하이픈만 사용할 수 있습니다.")
+    project_id = default_project_id(project.name, inArgs.id)
     central, remote = inConnection.destination, inConnection.remote
     marker, registry = inConnection.marker, inConnection.registry
     registry_path = central / ".jal-harness/projects.json"
     domains = sorted(set(inArgs.domain or []))
-    files, snapshot = snapshot_data(inConnection.source, marker["id"], domains, project)
     entry = registry["projects"].get(project_id)
+    registration = None
+    if remote:
+        discovery = discovery_module()
+        address = discovery.shareable_origin(project, RESOLVER)
+        registration = discovery.registration_status(project_id, address, entry)
+        if registration["state"] == "conflict":
+            raise WorkflowError(registration["reason"] + " 다른 --id를 지정해 link를 다시 미리보기 하세요.")
     if entry and entry.get("domains") != domains:
-        raise WorkflowError("중앙 등록부와 요청한 프로젝트 도메인이 다릅니다.")
+        raise WorkflowError(f"중앙 프로젝트 ID {project_id!r}의 등록 도메인과 충돌합니다. 다른 --id를 지정하거나 등록 도메인을 확인하세요.")
     if remote is None and entry and (central / entry["path"]).resolve() != project:
-        raise WorkflowError("같은 식별자의 다른 프로젝트 위치가 등록되어 있습니다.")
+        raise WorkflowError(f"중앙 프로젝트 ID {project_id!r}가 다른 위치에 등록되어 있습니다. 다른 --id를 지정하세요.")
+    files, snapshot = snapshot_data(inConnection.source, marker["id"], domains, project)
     agent_path = project / "AGENTS.md"
     claude_path = project / "CLAUDE.md"
     if agent_path.is_symlink() or claude_path.is_symlink() or (agent_path.exists() and not agent_path.is_file()) or (claude_path.exists() and not claude_path.is_file()):
@@ -663,6 +696,8 @@ def adopt_project(inArgs, inConnection):
     if not inArgs.apply:
         attributes_notice(project, attribute_rules, written)
     details["requested_note_policy"] = getattr(inArgs, "note_policy", None)
+    if registration:
+        details["registration"] = registration
     plan = preview("adopt-project", details)
     if not require_apply(inArgs, plan):
         return
@@ -1303,9 +1338,11 @@ def parse_args():
     policy = sub.add_parser("submission-policy", help="원격 후보 제출 대상과 공유 경로의 지속 승인 기록")
     policy.add_argument("project")
     policy.add_argument("--candidate", help="일회 후보 선택")
-    policy.add_argument("--candidate-path", action="append", default=[])
+    policy.add_argument("--candidate-path", action="append", default=[],
+                        help="공유할 후보의 프로젝트 상대 디렉터리. 확정 노트만 승인하는 경우를 제외하고 하나 이상 필요")
     policy.add_argument("--note-candidates", action="store_true", help="리드 확정 노트 종류의 지속 승인")
-    policy.add_argument("--evidence-path", action="append", default=[])
+    policy.add_argument("--evidence-path", action="append", default=[],
+                        help="파일 근거의 프로젝트 상대 디렉터리. 후보가 파일을 참조하는 경우 필요")
     bundle = sub.add_parser("submission-bundle", help="인수한 여러 프로젝트 후보를 단일 중앙 PR로 제출")
     bundle.add_argument("central")
     bundle.add_argument("operation", choices=("draft", "receive", "finalize", "submit", "status"))
@@ -1318,7 +1355,7 @@ def parse_args():
     source_migrate.add_argument("project")
     migrate = sub.add_parser("submission-migrate", help="구기록과 혼재 근거 탐색 이관")
     migrate.add_argument("project")
-    status = sub.add_parser("submission-status", help="제출·검토·승격·프로젝트 적용 상태 조회")
+    status = sub.add_parser("submission-status", help="제출·검토·승격·프로젝트 적용과 로컬 탐색 상태 조회")
     status.add_argument("project")
     status.add_argument("--refresh", action="store_true")
     status.add_argument("--startup", action="store_true")
@@ -1398,8 +1435,9 @@ def main():
         if args.command in ("ownership-migrate", "task-start", "task-assign", "task-resource", "task-release",
                             "task-status", "active-work", "archive", "final-approval", "task-lead-transfer",
                             "archive-batch", "knowledge-cleanup"):
-            module_name = "central_cleanup" if args.command == "knowledge-cleanup" else "task_workflow"
-            spec = importlib.util.spec_from_file_location("jal_harness_" + module_name, PLUGIN_ROOT / "scripts" / (module_name + ".py"))
+            if args.command != "knowledge-cleanup":
+                return task_workflow_module().run(args, globals()) or 0
+            spec = importlib.util.spec_from_file_location("jal_harness_central_cleanup", PLUGIN_ROOT / "scripts/central_cleanup.py")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module.run(args, globals()) or 0

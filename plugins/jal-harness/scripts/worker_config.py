@@ -247,7 +247,17 @@ def run(args, common_dir):
     effective = settings["project"] or settings["personal"] or DEFAULT
     result = {**settings, "effective": effective}
     if action in ("resolve", "delegate"):
-        result = resolve(effective, catalog(json.load(sys.stdin)), args.complexity)
+        raw = sys.stdin.read()
+        if not raw.strip():
+            raise ValueError(f"configure {action}의 표준 입력에 호스트 기능 JSON 객체를 전달하세요. "
+                             "호스트 목록이 없으면 PowerShell에서 '{}' | python project-workflow.py "
+                             f'configure "<프로젝트 경로>" {action}을 실행하세요.')
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"호스트 기능 JSON의 {exc.lineno}줄 {exc.colno}열을 수정하세요. "
+                             '예시 {"models":["모델"],"efforts":["medium"]}') from exc
+        result = resolve(effective, catalog(data), args.complexity)
         if action == "delegate":
             result = delegate(args, result)
     print(json.dumps(result, ensure_ascii=False, indent=2))

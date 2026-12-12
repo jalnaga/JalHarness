@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Orca 데스크톱의 사용자 입력 영수증과 Codex 원본을 읽기 전용으로 대조한다."""
+"""Orca 데스크톱의 사용자 입력 영수증과 제공자 원본을 읽기 전용으로 대조한다."""
 
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ from uuid import UUID
 
 CLIENT_RECEIPTS = """
 SELECT a.epoch, a.message_id, a.accepted_sequence, a.codex_thread_id, a.codex_turn_id,
-       a.admission_body_json, a.payload_json, a.submitted_at, r.method, r.result_json
+       a.admission_body_json, a.payload_json, a.submitted_at, a.item_id, a.submitted_sequence,
+       a.facts_json, r.method, r.result_json
 FROM journal_submission_attempts AS a
 JOIN agent_session_command_receipts AS r
   ON r.session_id = a.session_id AND r.operation_id = a.message_id
@@ -22,6 +24,12 @@ WHERE a.session_id = ? AND a.current = 1 AND a.admitted_personal = 1
   AND r.caller_key = 'desktop-renderer' AND r.method IN ('agentSession.send', 'agentSession.queuedMessageSend')
 ORDER BY a.accepted_sequence DESC
 """
+VISIBLE_MESSAGES = """
+SELECT item_id, sequence, payload_json FROM journal_items
+WHERE session_id = ? AND epoch = ? AND kind = 'message' AND message_role = ?
+  AND hidden = 0 AND root = 1 AND subagent_row = 0
+"""
+SCOPE_MARKER = re.compile(r"^JalHarness final [0-9a-f-]{36} [0-9a-f]{64}$", re.MULTILINE)
 
 
 def uuid(value):
@@ -45,26 +53,122 @@ def runtime(executable, *args):
     return runtime_reply(executable, *args)["result"]
 
 
-def client_events(session, allowed):
+def message_text(body, role):
+    if body.get("kind") != "message" or body.get("role") != role:
+        return None
+    blocks = body.get("blocks", [])
+    if len(blocks) == 1 and blocks[0].get("type") == "text" and isinstance(blocks[0].get("text"), str):
+        return blocks[0]["text"]
+    return None
+
+
+def encoded(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def shown_scope(db, session, row, packet, keyword):
+    # 입력이 접수되기 전에 같은 대화에 표시된 마지막 확인 범위를 대조한다.
+    if type(row["submitted_sequence"]) is not int:
+        return False
+    prior = db.execute(VISIBLE_MESSAGES + " AND sequence < ? ORDER BY sequence DESC LIMIT 1",
+                       (session, row["epoch"], "user", row["submitted_sequence"])).fetchone()
+    visible = db.execute(VISIBLE_MESSAGES + " AND sequence > ? AND sequence < ? ORDER BY sequence DESC",
+                         (session, row["epoch"], "assistant", prior["sequence"] if prior else -1,
+                          row["submitted_sequence"]))
+    confirmed = False
+    for _, _, payload in visible:
+        body = json.loads(payload).get("body", {})
+        blocks = body.get("blocks", [])
+        text = "\n".join(block["text"] for block in blocks if block.get("type") == "text")
+        if not text.strip():
+            continue
+        markers = SCOPE_MARKER.findall(text)
+        if not markers and confirmed:
+            continue
+        if markers != [keyword] or body.get("kind") != "message" or body.get("role") != "assistant":
+            return False
+        raw = text.partition(keyword)[2].strip()
+        if raw.startswith("```json\n"):
+            raw, separator, remaining = raw.removeprefix("```json\n").partition("\n```")
+            if not separator or remaining.strip():
+                return False
+        try:
+            visible_scope = json.loads(raw)
+        except ValueError:
+            return False
+        expected = {key: packet[key] for key in ("scope", "selection", "decision")}
+        if encoded(visible_scope) == encoded(expected):
+            confirmed = True
+            continue
+        # 조합의 각 저장소 범위에 선택과 결정이 이미 들어 있는 표시 형식이다.
+        projects = packet["scope"].get("projects")
+        if (encoded(visible_scope) != encoded(packet["scope"]) or not isinstance(projects, dict)
+                or packet["decision"] is not None or encoded(packet["selection"]) != encoded({
+                    key: value["selection"] for key, value in projects.items()})):
+            return False
+        confirmed = True
+    return confirmed
+
+
+def client_events(session, family, allowed, packet, keyword):
     journal = Path(os.environ["APPDATA"]) / "Orca" / "agent-session-domain.db"
     with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
         db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        thread = None
+        if family == "claude":
+            records = db.execute("SELECT record_json FROM agent_session_records WHERE session_id = ?",
+                                 (session,)).fetchall()
+            if len(records) != 1:
+                return
+            record = json.loads(records[0][0])
+            handles = record.get("providerHandleChain", [])
+            handle = handles[-1].get("handle", {}) if handles else {}
+            thread = handle.get("sessionId")
+            if record.get("provider") != family or handle.get("provider") != family or not uuid(thread):
+                return
         for row in db.execute(CLIENT_RECEIPTS, (session,)):
             body = json.loads(row["admission_body_json"])
-            blocks = body.get("blocks", [])
-            if len(blocks) != 1 or blocks[0].get("type") != "text" or blocks[0].get("text") not in allowed:
+            text = message_text(body, "user")
+            if text not in allowed:
                 continue
-            text = blocks[0]["text"]
             payload, receipt = json.loads(row["payload_json"]), json.loads(row["result_json"])
             # 진행 중인 턴에 추가한 사용자 입력은 source를 생략할 수 있다.
-            # 데스크톱 호출 영수증과 호스트가 표시한 본문은 두 경로에서 모두 필요하다.
             source = payload.get("source", {"kind": "user"})
-            if (body.get("typedBy") == {"by": "host"} and body.get("kind") == "message" and body.get("role") == "user"
-                    and payload.get("origin") == "client" and isinstance(source, dict) and source.get("kind") == "user"
-                    and receipt == dict(kind="journal-row", epoch=row["epoch"], sequence=row["accepted_sequence"])
-                    and row["codex_thread_id"] and row["codex_turn_id"]):
-                yield dict(row, resolved_at=payload.get("resolvedAt")), text
+            if (payload.get("origin") != "client" or not isinstance(source, dict) or source.get("kind") != "user"
+                    or receipt != dict(kind="journal-row", epoch=row["epoch"], sequence=row["accepted_sequence"])):
+                continue
+            natural = not text.startswith(keyword + " ")
+            if family == "codex":
+                if body.get("typedBy") != {"by": "host"} or not (row["codex_thread_id"] and row["codex_turn_id"]):
+                    continue
+            if family == "claude" or natural:
+                items = db.execute(VISIBLE_MESSAGES + " AND item_id = ?",
+                                   (session, row["epoch"], "user", row["item_id"])).fetchall()
+                if (len(items) != 1 or type(row["submitted_sequence"]) is not int
+                        or items[0]["sequence"] <= row["submitted_sequence"]
+                        or json.loads(items[0]["payload_json"]).get("body") != body):
+                    continue
+            if natural and not shown_scope(db, session, row, packet, keyword):
+                continue
+            provider_event = None
+            if family == "claude":
+                provider_id = payload.get("providerItemId", "").split(":")
+                facts = json.loads(row["facts_json"])
+                admission = facts.get("admission", {})
+                submitted_handle = admission.get("providerHandle") or {}
+                admitted = (admission.get("sourceKind") == "user" if row["method"] == "agentSession.send" else
+                            admission.get("sourceKind") in (None, "user")
+                            and facts.get("presentationMember") is True and facts.get("normalizedHandOff") is True)
+                if (body.get("typedBy") not in (None, {"by": "host"}) or provider_id[:2] != [family, thread]
+                        or len(provider_id) != 3 or not uuid(provider_id[-1])
+                        or admission.get("origin") != "client" or not admitted
+                        or (submitted_handle.get("kind") == family and submitted_handle.get("sessionId") != thread)):
+                    continue
+                provider_event = provider_id[-1]
+            yield dict(row, resolved_at=payload.get("resolvedAt"), claude_thread=thread,
+                       claude_event=provider_event), text
 
 
 def response_echo(data, row, text):
@@ -83,23 +187,27 @@ def response_echo(data, row, text):
             and row["submitted_at"] <= created * 1000 <= row["resolved_at"])
 
 
-def codex_events(executable, session, identifier, matches):
-    hits = runtime(executable, "search", identifier, "--scope", "conversation", "--agent", "codex",
-                   "--fresh", "--limit", "30")["hits"]
-    threads = {r["codex_thread_id"] for r, _ in matches}
+def transcript_sources(executable, session, identifier, family, threads, directory):
+    hits = runtime(executable, "search", identifier, "--scope", "conversation", "--agent", family,
+                   "--fresh", "--limit", "30", "--environment", "local")["hits"]
     sources = {
         (hit["sessionId"], hit["source"]["filePath"], hit.get("accountHome"))
-        for hit in hits if hit.get("agent") == "codex" and hit.get("sessionId") in threads
+        for hit in hits if hit.get("agent") == family and hit.get("sessionId") in threads
         and (hit.get("structuredSession") or {}).get("sessionId") == session
         and (hit.get("source") or {}).get("presence") == "present"
         and not hit.get("accountWslDistro")
     }
-    events, echoes = {}, {}
     for thread, filename, account_home in sources:
         path = Path(filename)
-        home = Path(account_home) if account_home else Path.home() / ".codex"
-        if not path.resolve().is_relative_to((home / "sessions").resolve()) or path.suffix != ".jsonl":
-            continue
+        home = Path(account_home) if account_home else Path.home() / ("." + family)
+        if path.is_absolute() and path.resolve().is_relative_to((home / directory).resolve()) and path.suffix == ".jsonl":
+            yield thread, path.resolve()
+
+
+def codex_events(executable, session, identifier, matches):
+    threads = {r["codex_thread_id"] for r, _ in matches}
+    events, echoes = {}, {}
+    for thread, path in set(transcript_sources(executable, session, identifier, "codex", threads, "sessions")):
         matching = {row["message_id"]: (row, text) for row, text in matches if row["codex_thread_id"] == thread}
         with path.open("rb") as stream:
             meta = json.loads(stream.readline())
@@ -134,6 +242,71 @@ def codex_events(executable, session, identifier, matches):
     for message, records in echoes.items():
         events.setdefault(message, records)
     return [record for records in events.values() for record in records]
+
+
+def claude_events(executable, session, identifier, matches):
+    threads = {row["claude_thread"] for row, _ in matches}
+    for thread, path in set(transcript_sources(executable, session, identifier, "claude", threads, "projects")):
+        if path.name != thread + ".jsonl":
+            continue
+        matching = {}
+        for row, text in matches:
+            if row["claude_thread"] == thread:
+                matching.setdefault(row["claude_event"], []).append((row, text))
+        with path.open("rb") as stream:
+            for raw in stream:
+                if not raw.endswith(b"\n"):
+                    break
+                event = json.loads(raw)
+                if (event.get("type") != "user" or event.get("sessionId") != thread
+                        or event.get("isSidechain") is not False or event.get("isMeta")):
+                    continue
+                body = event.get("message", {})
+                for row, text in matching.get(event.get("uuid"), []):
+                    if (body.get("role") == "user" and body.get("content") in (
+                            text, [{"type": "text", "text": text}])):
+                        yield dict(event_id=event["uuid"], host_message_id=row["message_id"], thread_id=thread, text=text)
+
+
+def local_agent(executable, session):
+    identifier = session.removeprefix("orca_session_id:")
+    if not uuid(identifier):
+        return None, []
+    agent = runtime(executable, "agent", "show", "orca_session_id:" + identifier, "--environment", "local")
+    if agent.get("orcaSessionId") != identifier:
+        return identifier, []
+    return identifier, [place for place in agent.get("places", [])
+                        if place.get("kind") == "chat" and place.get("hostId") == "local"
+                        and place.get("agent") in ("codex", "claude")]
+
+
+def working_session(executable, session, paths):
+    identifier = session.removeprefix("orca_session_id:")
+    if (identifier != os.environ.get("ORCA_AGENT_SESSION_ID", "").removeprefix("orca_session_id:")
+            or not all(os.environ.get(name) for name in ("ORCA_STRUCTURED_SESSION", "ORCA_AGENT_SESSION_SPAWN_TOKEN"))):
+        return False
+    _, places = local_agent(executable, session)
+    expected = {Path(path).resolve() for path in paths}
+    return any(place.get("state") == "working" and "::" in place.get("worktreeId", "")
+               and Path(place["worktreeId"].split("::", 1)[1]).resolve() in expected for place in places)
+
+
+def approval_instructions(packet):
+    scope = packet.get("scope")
+    if not isinstance(scope, dict) or not uuid(packet["request_id"]):
+        return {}
+    shown = {key: packet[key] for key in ("scope", "selection", "decision")}
+    if hashlib.sha256(encoded(shown)).hexdigest() != packet["scope_sha256"]:
+        return {}
+    replies = {"전부 진행해": "approve", "전부 진행해줘": "approve", "전부 진행해 주세요": "approve"}
+    scopes = [entry["scope"] for entry in scope["projects"].values()] if "projects" in scope else [scope]
+    if scopes and all({"integrate", "publish"} <= set(item["stages"])
+                      and item.get("push_ref") == item["target_ref"] == "refs/heads/master" for item in scopes):
+        directive = "마스터에 병합하고 원격 푸시하고 아카이빙 해줘"
+        for prefix in ("", "작동하네. 서밋했어. "):
+            for ending in ("", "."):
+                replies[prefix + directive + ending] = "approve"
+    return replies
 
 
 def cleanup_location(packet, base):
@@ -219,33 +392,40 @@ def observe(executable, packet):
         return {}
     if action == "lead_execution":
         session = packet["lead"]
-        if not (uuid(session) and session == packet["execution_session"] == os.environ.get("ORCA_AGENT_SESSION_ID")
-                and os.environ.get("ORCA_STRUCTURED_SESSION") and os.environ.get("ORCA_AGENT_SESSION_SPAWN_TOKEN")):
-            return {}
-        agent = runtime(executable, "agent", "show", "orca_session_id:" + session)
-        expected = {Path(packet["worktree"]).resolve(), Path.cwd().resolve()}
-        if agent.get("orcaSessionId") == session and any(
-                p.get("agent") == "codex" and p.get("kind") == "chat" and p.get("hostId") == "local"
-                and p.get("state") == "working" and "::" in p["worktreeId"]
-                and Path(p["worktreeId"].split("::", 1)[1]).resolve() in expected for p in agent.get("places", [])):
+        identifier = session.removeprefix("orca_session_id:")
+        if (identifier == (packet["execution_session"] or "").removeprefix("orca_session_id:")
+                and working_session(executable, session, (packet["worktree"], Path.cwd()))):
             return dict(status="confirmed", session=session, generation=packet["generation"], request_id=packet["request_id"])
+        return {}
+    if action == "stage_execution":
+        paths = (packet["worktree"],) if packet["role"] == "accept" else (packet["worktree"], packet["checkout"])
+        if working_session(executable, packet["session"], paths):
+            return dict(status="confirmed", **{key: packet[key] for key in (
+                "session", "role", "task", "checkout", "worktree", "head")})
         return {}
     if action not in ("final_approval", "uat_observe"):
         return {}
     session = packet["session"]
-    if not uuid(session):
+    _, places = local_agent(executable, session)
+    families = {place["agent"] for place in places}
+    if len(families) != 1:
         return {}
+    family = families.pop()
     if action == "final_approval":
         identifier = packet["request_id"]
         keyword = f"JalHarness final {identifier} {packet['scope_sha256']}"
-        allowed = {f"{keyword} {decision}": decision for decision in ("approve", "defer", "reject")}
+        allowed = approval_instructions(packet) | {f"{keyword} {decision}": decision
+                                                   for decision in ("approve", "defer", "reject")}
     else:
         identifier = packet["run_id"]
-        allowed = {f"JalHarness uat {identifier} {packet['source_sha']} {packet['outcome']}": packet["outcome"]}
-    matches = list(client_events(session, allowed))
-    if not matches:
+        keyword = f"JalHarness uat {identifier} {packet['source_sha']}"
+        allowed = {f"{keyword} {packet['outcome']}": packet["outcome"]}
+    journal_session = session.removeprefix("orca_session_id:")
+    matches = list(client_events(journal_session, family, allowed, packet, keyword))
+    if not matches or len({row["message_id"] for row, _ in matches}) != len(matches):
         return {}
-    events = codex_events(executable, session, identifier, matches)
+    events = (codex_events(executable, journal_session, identifier, matches) if family == "codex"
+              else list(claude_events(executable, journal_session, identifier, matches)))
     if len(events) != 1 or (packet.get("event_id") and packet["event_id"] != events[0]["event_id"]):
         return {}
     event = dict(events[0], source="human", session=session)
@@ -257,9 +437,15 @@ def observe(executable, packet):
 
 def main():
     try:
-        if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute() or Path(sys.argv[1]).suffix.lower() != ".exe":
+        if (sys.argv[2:] not in ([], ["--current-orca"]) or len(sys.argv) < 2
+                or not Path(sys.argv[1]).is_absolute() or Path(sys.argv[1]).suffix.lower() != ".exe"):
             raise ValueError("신뢰하는 Orca 실행 파일의 절대 경로가 필요합니다.")
-        result = observe(sys.argv[1], json.load(sys.stdin))
+        packet = json.loads(sys.stdin.buffer.read())
+        if sys.argv[2:] and packet["action"] in ("final_approval", "uat_observe"):
+            current = os.environ.get("ORCA_AGENT_SESSION_ID", "").removeprefix("orca_session_id:")
+            if not uuid(current) or packet["session"].removeprefix("orca_session_id:") != current:
+                raise ValueError("등록된 사용자 대화에서 같은 요청을 조회하세요.")
+        result = observe(sys.argv[1], packet)
     except (KeyError, OSError, ValueError, TypeError, sqlite3.Error, subprocess.SubprocessError):
         print("Orca 호스트 요청의 관측 결과를 확인할 수 없습니다.", file=sys.stderr)
         return 1

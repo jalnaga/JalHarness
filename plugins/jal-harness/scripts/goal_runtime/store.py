@@ -163,7 +163,10 @@ def snapshot(db, goal_id, cursor=None):
         if cursor is not None and latest_cursor(db, goal_id):
             raise GoalError("cursor_not_found")
         raise GoalError("goal_not_found")
-    return json.loads(row["snapshot"])
+    state = json.loads(row["snapshot"])
+    if cursor is None:
+        workers.close_information_notes(state)
+    return state
 
 
 def latest_cursor(db, goal_id):
@@ -205,6 +208,7 @@ def previous(db, operation, request):
 
 
 def append_event(db, operation, request, state, result):
+    workers.close_information_notes(state)
     if operation in ("goal.close", "goal.run_completed"):
         state["knowledge_candidates"] = knowledge_review.summarize(state)
     state["cursor"] += 1
@@ -359,6 +363,8 @@ def mutate(db, operation, request, checkout=None):
                 raise GoalError("resume_single_repo_for_completion")
             if request["target_ref"] != state["final_ref"]:
                 raise GoalError("wrong_final_ref")
+            if any(workers.pending_notices(state, t["task_id"]) for t in state["tasks"]):
+                raise GoalError("unresolved_notes")
             reports = {r["criterion_id"]: r for r in state.get("criterion_reports", [])
                        if r["target_sha"] == request["final_sha"]}
             checked = validation.gate(checkout, state, request["target_ref"], request["final_sha"])
@@ -431,7 +437,7 @@ def launch(path, checkout, operation, req):
                 if target != a["task_id"]:
                     packet["assignment"]["notes"] = [n for n in packet["assignment"]["notes"] if n.get("notice")]
                 if action == "start":
-                    a["launch_notices"] = [n["note_id"] for n in packet["assignment"]["notes"] if n.get("notice")]
+                    a["launch_notes"] = [n["note_id"] for n in packet["assignment"]["notes"]]
                 current = workers.latest(state)
                 packet["assignment"]["peers"] = [
                     dict(task_id=t["task_id"], name=t["name"], deliverable=t.get("deliverable"),
@@ -525,8 +531,9 @@ def launch(path, checkout, operation, req):
                 event = "worker.host_observed"
             if ("context" in a and a["status"] == "assigned" and status in ("running", "completed")
                     and session and observed == a["host_receipt"]):
-                sent = {n["note_id"] for n in packet["assignment"].get("notes", []) if n.get("notice")}
-                record_notice_delivery(state, a, sent if family == "orca" else a.get("launch_notices", []), session)
+                sent = {n["note_id"] for n in packet["assignment"].get("notes", [])}
+                record_note_delivery(state, a, sent if family == "orca" else a.get("launch_notes", a.get("launch_notices", [])),
+                                     session)
                 if observed.get("survey_finished") is True:
                     a["survey_finished"] = True
                 a.pop("message_warning", None)
@@ -578,7 +585,7 @@ def record_messages(db, state, attempt, report):
             mutate(db, op, req)
 
 
-def record_notice_delivery(state, attempt, sent, session):
+def record_note_delivery(state, attempt, sent, session):
     target = attempt["context"].get("notice_task", attempt["task_id"])
     for note in workers.pending_notes(state, target):
         if note["note_id"] not in sent:
@@ -596,6 +603,9 @@ def dependency_state(path, checkout, operation, request):
         state = current_state(db, goal_id)
         if operation == "goal.resume":
             page = events(db, goal_id, request.get("after", 0), request.get("limit", 2**63 - 1))
+            last = db.execute("SELECT metadata FROM events WHERE goal_id=? AND sequence=?",
+                              (goal_id, state["cursor"])).fetchone()
+            page["progress"] = workers.progress(state, json.loads(last["metadata"])["occurred_at"])
             attempts = list(project_attempts(db))
     if any("required_ref" in edge for edge in state["dependencies"]):
         changes.check_reachability(checkout, state)

@@ -258,6 +258,22 @@ function render(d){
   text("target","통합 대상 "+d.target_ref+"　→　최종 "+d.final_ref);
   const a = d.activity.at(-1);
   text("stage","#"+d.cursor+"　"+when(a.time)+"　"+a.title);
+  const progressPanel = el("goalProgress");
+  const progress = d.progress;
+  progressPanel.hidden = !progress;
+  progressPanel.replaceChildren();
+  if (progress) {
+    const counts = progress.counts;
+    const summary = [["완료",counts.completed],["진행",counts.running],["대기",counts.waiting],["보류",counts.held]]
+      .map(([label,count]) => label+" "+count+"건").join(" · ");
+    progressPanel.append(node("h2",`계획 ${progress.revision}차 · ${progress.status_label}`),
+      node("p",`전체 ${counts.total}건 · ${summary}`));
+    if (progress.current_tasks.length) progressPanel.append(node("p","현재 작업 " +
+      progress.current_tasks.map(task => `${task.name} (${task.status_label})`).join(" · ")));
+    if (progress.waiting_reason) progressPanel.append(node("p",progress.waiting_reason));
+    if (progress.next_actor) progressPanel.append(node("p","다음 담당 " + progress.next_actor));
+    progressPanel.append(node("small","마지막 갱신 " + new Date(progress.updated_at).toLocaleString("ko-KR")));
+  }
   controls(); renderMap(d);
   const stats = [["충족된 기준",d.criteria_passed+" / "+d.criteria_total],["병합된 PR",d.merged_pr_count],
     ["작업 노트",d.note_count],["최종 대상",d.final_ref.replace(/^refs\/heads\//,"")]];
@@ -382,8 +398,9 @@ async function loadCatalog(){
     }
     options(el("project"),catalog.map(p=>p.project),catalog.map(p=>p.name || p.project));
     const params=new URLSearchParams(location.search);
-    const project=previous || params.get("project");
-    if (catalog.some(p=>p.project===project)) el("project").value=project;
+    const requested=previous || params.get("project");
+    const project=catalog.some(p=>p.project===requested) ? requested : catalog.find(p=>p.goals.length)?.project;
+    if (project) el("project").value=project;
     const target=project===params.get("project") ? params.get("goal") : null;
     const entry=catalog.find(p=>p.project===project);
     if (target && entry && !entry.goals.includes(target)){

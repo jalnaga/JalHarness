@@ -88,7 +88,10 @@ class Tasks:
         self.registry = self.common / 'jal-harness-task-ownership.json'
         self.api.no_symlink_path(self.registry)
         if self.registry.exists():
-            self.base = Path(self.api.read_json(self.registry)['base_checkout']).resolve()
+            recorded_base = self.api.read_json(self.registry).get('base_checkout')
+            if not isinstance(recorded_base, str) or not Path(recorded_base).is_absolute():
+                self.fail(f'작업 소유권 장부의 기준 checkout이 올바르지 않습니다. {self.registry} 원본을 보존하고 검증된 백업에서 기준 경로를 확인하세요.')
+            self.base = Path(recorded_base).resolve()
         else:
             self.base = root if args.command == 'task-start' else locations[0]
         if self.base not in locations:
@@ -103,11 +106,11 @@ class Tasks:
     def approval(self):
         return importlib.import_module('.final_approval', load_ownership().__package__)
 
-    def git(self, root, *args, check=True, binary=False):
+    def git(self, root, *args, check=True, binary=False, env_overrides=None):
         result = subprocess.run(['git', '-C', str(root), *self.api.LONGPATHS, *map(str, args)],
                                 capture_output=True, text=not binary, check=False,
                                 **({} if binary else {'encoding': 'utf-8', 'errors': 'replace'}),
-                                env=dict(os.environ, GIT_TERMINAL_PROMPT='0'), timeout=900)
+                                env=dict(os.environ, GIT_TERMINAL_PROMPT='0') | (env_overrides or {}), timeout=900)
         if check and result.returncode:
             self.fail(f"Git {args[0]} 실패: {result.stderr}")
         return result
@@ -149,9 +152,8 @@ class Tasks:
             self.fail('배정된 작업을 찾을 수 없습니다.')
         return selected
 
-    def guidance(self, root):
+    def guidance(self, root, manifest):
         """원격 기본 이력에서 읽고 실패 때만 검증된 snapshot을 사용한다."""
-        _, manifest = self.api.project_state(self.base)
         if manifest.get("knowledge_mode") == "local":
             head = self.git(self.base, 'rev-parse', 'HEAD').stdout.strip()
             data = (self.base / 'AGENTS.md').read_bytes()
@@ -160,12 +162,17 @@ class Tasks:
                         root=str(self.common / 'jal-harness-guidance' / digest),
                         files={'AGENTS.md': digest}, domain_bodies=False), {'AGENTS.md': data}
         error = None
+        registration = None
         try:
             central = self.api.RESOLVER.clone_remote(manifest['central_remote'], root / 'central', manifest['central_id'])
             paths = self.api.RESOLVER.reference_files(central, manifest['domains'])
             paths = sorted(set(paths) | {relative for relative in self.api.RESOLVER.bundle_files(central) if any(relative.startswith('.agents/references/domains/' + domain + '/') for domain in manifest['domains'])})
             head = self.git(central, 'rev-parse', 'HEAD').stdout.strip()
             files = {relative: self.git(central, 'show', f'{head}:{relative}', binary=True).stdout for relative in paths}
+            registry = self.api.read_json(central / '.jal-harness/projects.json')
+            if not isinstance(registry.get('projects'), dict):
+                self.fail('중앙 프로젝트 등록부 형식이 올바르지 않습니다.')
+            registration = registry['projects'].get(manifest['id'])
             version = self.api.RESOLVER.central_version(central)
             source, stale = 'central', False
         except (self.api.WorkflowError, self.api.RESOLVER.ResolveError, OSError, KeyError) as failure:
@@ -173,13 +180,20 @@ class Tasks:
             pinned = [task['guidance'] for task in reversed(self.read()['tasks']) if task.get('guidance')]
             verified = None
             for saved in pinned:
+                if saved.get('project_settings', manifest) != manifest:
+                    continue
                 folder = Path(saved['root'])
-                if all((folder / path).is_file() and not (folder / path).is_symlink() and hashlib.sha256((folder / path).read_bytes()).hexdigest() == digest for path, digest in saved['files'].items()):
+                try:
+                    saved_files = {path: self.api.RESOLVER.safe_file(folder, path).read_bytes()
+                                   for path in saved['files']}
+                except (self.api.RESOLVER.ResolveError, OSError):
+                    continue
+                if all(hashlib.sha256(raw).hexdigest() == saved['files'][path]
+                       for path, raw in saved_files.items()):
                     verified = saved
                     break
             if verified:
-                files = {path: (Path(verified['root']) / path).read_bytes() for path in verified['files']}
-                return dict(verified, stale=True, remote_error='원격 최신 지침 확보 실패; 검증된 고정 사본 사용: ' + error), files
+                return dict(verified, stale=True, remote_error='원격 최신 지침 확보 실패; 검증된 고정 사본 사용: ' + error), saved_files
             snapshot = self.api.snapshot_current(self.base)
             files = {relative: (self.base / '.jal-harness/snapshot/central' / relative).read_bytes() for relative in snapshot['files']}
             head, version = snapshot['central_commit'], snapshot['central_version']
@@ -187,8 +201,10 @@ class Tasks:
         if not re.fullmatch(r'(?:[a-f0-9]{40}|[a-f0-9]{64})', str(head)) or 'AGENTS.md' not in files:
             self.fail('확인 커밋의 유효한 중앙 지침이 없습니다.')
         hashes = {relative: hashlib.sha256(raw).hexdigest() for relative, raw in files.items()}
+        content = self.api.digest(hashes)
         result = dict(central_commit=head, central_version=version, source=source, stale=stale,
-                      root=str(self.common / 'jal-harness-guidance' / head), files=hashes, domain_bodies=not stale)
+                      root=str(self.common / 'jal-harness-guidance' / content), files=hashes, domain_bodies=not stale,
+                      project_settings=manifest, registration=registration)
         # 원격 실패 문자열의 임시 경로는 승인 해시를 불안정하게 만들지 않는다.
         if error:
             result['remote_error'] = '원격 최신 지침 확보 실패; 검증된 snapshot 사용: ' + error
@@ -197,7 +213,7 @@ class Tasks:
     def start(self):
         identifier = self.identifier(self.args.task)
         data = self.read()
-        if any(row['task_id'] == identifier for row in data['tasks']):
+        if any(Path(row['task_id']) == Path(identifier) for row in data['tasks']):
             self.fail('이미 배정된 작업 ID입니다. 자동 역할 승격·교체하지 않습니다.')
         work = Path(self.args.worktree).resolve()
         self.api.no_symlink_path(Path(self.args.worktree).absolute())
@@ -209,7 +225,6 @@ class Tasks:
         if any(Path(row['worktree']).resolve() == work or row['branch'] == branch for row in data['tasks']):
             self.fail('이미 다른 작업이 소유한 worktree·브랜치입니다.')
         scopes = sorted(set(self.scope(value) for value in self.args.scope))
-        load_ownership().check_legacy_start(self.common, scopes)
         parent = next((row for row in data['tasks'] if row['task_id'] == self.args.parent_task), None)
         within = lambda child, root: child == root or child.startswith(root + '/')
         if self.args.parent_task and (parent is None or parent.get('editing_released')
@@ -218,14 +233,18 @@ class Tasks:
         ancestors = set()
         cursor = parent
         while cursor:
+            if cursor['task_id'] in ancestors:
+                self.fail('공유 작업 소유권의 부모 관계가 순환합니다. 장부의 부모 배정을 확인하세요.')
             ancestors.add(cursor['task_id'])
             cursor = next((row for row in data['tasks'] if row['task_id'] == cursor.get('parent_task')), None)
         for row in data['tasks']:
             if (not row.get('editing_released') and row['task_id'] not in ancestors
                     and any(within(a, b) or within(b, a) for a in scopes for b in row['scopes'])):
-                self.fail(f"다른 작업과 편집 범위가 겹칩니다: {row['task_id']}")
+                self.fail(f"다른 작업과 편집 범위가 겹칩니다: {row['task_id']}. 범위를 조정한 뒤 task-start를 다시 미리보기 하세요.")
+        _, manifest = self.api.project_state(self.base)
         with tempfile.TemporaryDirectory(prefix='jh-task-') as temporary:
-            guidance, files = self.guidance(Path(temporary))
+            guidance, files = self.guidance(Path(temporary), manifest)
+        claims = load_ownership().check_legacy_start(self.common, scopes)
         task = dict(task_id=identifier, coordinator=self.args.coordinator, worktree=str(work), branch=branch,
                     scopes=scopes, guidance=guidance, final_approval_required=True)
         mode, checkpoints = self.args.mode, self.args.checkpoint
@@ -240,13 +259,32 @@ class Tasks:
                 task["handoff_protocol"] = record["handoff_protocol"]
         if self.args.parent_task:
             task['parent_task'] = self.args.parent_task
-        details = dict(before=data, task=task, head=self.git(work, 'rev-parse', 'HEAD').stdout.strip())
-        plan = self.api.preview('task-start', details)
-        if not self.api.require_apply(self.args, plan):
+        policy_paths = [self.common / 'jal-harness-worker-policy.json',
+                        self.base / '.jal-harness/submission-policy.json']
+        policies = {'archive_sessions': self.archive_policy()}
+        for path in policy_paths:
+            self.api.no_symlink_path(path)
+            policies[path.name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        details = dict(before=data, task=task, head=self.git(work, 'rev-parse', 'HEAD').stdout.strip(),
+                       project_settings=manifest, policies=policies, goal_claims=claims)
+        ownership_fields = ('task_id', 'coordinator', 'worktree', 'branch', 'scopes', 'parent_task',
+                            'editing_released', 'workers', 'resources')
+        owners = [{key: row.get(key) for key in ownership_fields}
+                  for row in sorted(data['tasks'], key=lambda row: row['task_id'])]
+        provenance = {'central_commit', 'remote_error'}
+        selection = {key: value for key, value in guidance.items() if key not in provenance}
+        identity = dict(details, before=dict(base_checkout=data['base_checkout'], owners=owners),
+                        task=dict(task, guidance=selection))
+        plan = self.api.preview('task-start', details, inIdentity=identity)
+        if not self.args.apply:
             return
+        if self.args.expect_plan != plan:
+            paths = ', '.join(sorted(guidance['files']))
+            self.fail(f'작업 등록 계획이 바뀌었습니다. 적용 지침({paths}), 프로젝트 설정·정책, 작업 요청·소유권을 비교할 수 있도록 같은 task-start 명령을 --apply와 --expect-plan 없이 다시 미리보기 하세요.')
         pinned = Path(guidance['root'])
         for relative, raw in files.items():
             destination = pinned / relative
+            self.api.no_symlink_path(destination)
             if destination.exists() and destination.read_bytes() != raw:
                 self.fail('고정 지침 사본이 변조되었습니다.')
         for relative, raw in files.items():
@@ -264,15 +302,26 @@ class Tasks:
         if (actor != task['coordinator'] or not worker.strip() or len(set(requested)) != len(requested)
                 or set(requested) - {*ARCHIVE_ROLES, 'implement'} or set(requested) & roles.keys()):
             self.fail('코디네이터, 배정할 역할과 기존 배정을 확인하세요.')
-        combined = [role for role, who in roles.items() if who == worker] + requested
-        if any(self.independent(role, policy) for role in combined) and (worker == actor or len(combined) > 1):
+        identity = worker.removeprefix('orca_session_id:')
+        combined = [role for role, who in roles.items() if who.removeprefix('orca_session_id:') == identity] + requested
+        if (any(self.independent(role, policy, task) for role in combined)
+                and (identity == actor.removeprefix('orca_session_id:') or len(combined) > 1)):
             self.fail('판정 역할에 독립 워커를 배정해야 합니다.')
-        details = dict(task=task, roles=requested, worker=worker, policy=policy)
+        work = Path(task['worktree'])
+        head = self.stage_head(work, task['branch'])
+        if not head and 'accept' in requested:
+            return self.stage_pending(task, 'accept', 'worktree_changed')
+        details = dict(task=task, roles=requested, worker=worker, policy=policy, head=head)
         if len(requested) == 1:
             details['role'] = requested[0]
         plan = self.api.preview('task-assign', details)
         if self.api.require_apply(self.args, plan):
+            status = self.approval.stage_host_status(self, task, 'assign', work, head)
+            if status:
+                return self.stage_pending(task, requested[0], status, requested_actor=actor)
             task.setdefault('workers', {}).update(dict.fromkeys(requested, worker))
+            if re.fullmatch(r'[0-9a-f-]{36}', identity) and self.approval.uses_installed_orca(self.base):
+                task['orca_stage_roles'] = sorted(set(task.get('orca_stage_roles', [])) | set(requested))
             self.save(data)
 
     def resource_observation(self, task, path, kind):
@@ -327,17 +376,66 @@ class Tasks:
         return archive_policy(self.common)
 
     @staticmethod
-    def independent(role, policy):
-        return role == 'implement' or policy == 'always' or (policy == 'judgment_only' and role == 'accept')
+    def independent(role, policy, task=None):
+        return (role == 'implement' or policy == 'always'
+                or (policy == 'judgment_only' and (role == 'accept'
+                    or (role == 'verify' and (task or {}).get('final_approval_required', False)))))
 
     def stage_actor(self, task, action, policy):
         actor = task.get('workers', {}).get(action)
-        if self.independent(action, policy):
-            if (not actor or actor == task['coordinator'] or
-                    list(task.get('workers', {}).values()).count(actor) != 1):
+        if self.independent(action, policy, task):
+            if not actor:
+                return None
+            identity = actor.removeprefix('orca_session_id:')
+            if (identity == task['coordinator'].removeprefix('orca_session_id:') or
+                    [worker.removeprefix('orca_session_id:') for worker in task['workers'].values()].count(identity) != 1):
                 return None
             return actor
         return actor or task['coordinator']
+
+    def stage_head(self, root, branch=None):
+        common = self.git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir', check=False)
+        if common.returncode or Path(common.stdout.strip()).resolve() != self.common:
+            return None
+        if branch and self.git(root, 'symbolic-ref', '--short', 'HEAD', check=False).stdout.strip() != branch:
+            return None
+        return self.git(root, 'rev-parse', '--verify', 'HEAD', check=False).stdout.strip() or None
+
+    def stage_context(self, task, role, code=None):
+        actor = None if code == 'independent_verification_required' else self.stage_actor(task, role, self.archive_policy())
+        phase = task.get('archive', {}).get('state')
+        work = Path(task['worktree'])
+        root = work if role == 'accept' else self.base
+        head = self.stage_head(root, task['branch'] if role == 'accept' else None)
+        coordinator = task['coordinator']
+        script = str(Path(__file__).resolve().with_name('project-workflow.py'))
+        command = [sys.executable, script]
+        if actor:
+            next_action = dict(operation='archive', actor=actor, checkout=str(root), needs=['verify_command'])
+            next_action['argv'] = command + ['archive', str(self.base), '--task', task['task_id'], '--stage', role,
+                                             '--actor', actor, '--verify-command', '<JSON argv>']
+            if role == 'accept':
+                next_action['needs'].append('uat_evidence_or_not_required')
+        else:
+            next_action = dict(operation='task-assign', actor=coordinator, checkout=str(work),
+                               needs=['independent_host_session'], host_action='start_or_locate_independent_session')
+            if launcher := self.approval.installed_orca_host():
+                target = work if role == 'accept' else self.base
+                next_action['host_argv'] = [launcher[-2], 'agent', 'launch', '--agent', '<codex|claude>', '--surface',
+                                            'chat', '--worktree', 'path:' + target.as_posix(), '--environment', 'local', '--json']
+            next_action['argv'] = command + ['task-assign', str(self.base), '--task', task['task_id'], '--actor',
+                                             coordinator, '--role', role, '--worker', '<host session>']
+        next_action['apply'] = ['--apply', '--expect-plan', '<PLAN_SHA256>']
+        if code in ('approval_host_failed', 'approval_host_unconfigured'):
+            next_action['host_action'] = 'connect_approval_host'
+        return dict(status=code or ('acceptance_pending' if actor else 'assignment_pending'), phase=phase,
+                    stage=role, role=role, actor=actor, coordinator=coordinator, task=task['task_id'],
+                    checkout=str(self.base), worktree=str(work), branch=task['branch'], head=head,
+                    next_action=next_action)
+
+    def stage_pending(self, task, role, code=None, **fields):
+        context = self.stage_context(task, role, code)
+        return self.approval.pending(self, context.pop('status'), **context, **fields)
 
     def release(self):
         data = self.read()
@@ -493,6 +591,7 @@ class Tasks:
                 self.fail('archive_cleanup_registration_changed')
             check_ready(moved)
             check_occupancy(moved)
+            self.require_outbox_preserved(moved, state)
             self.git(self.base, 'worktree', 'remove', str(moved))
             return
         if os.name == 'nt':
@@ -504,6 +603,7 @@ class Tasks:
             self.git(self.base, 'worktree', 'move', str(work), str(moved))
             work = moved
         check_occupancy(work)
+        self.require_outbox_preserved(work, state)
         self.git(self.base, 'worktree', 'remove', str(work))
 
     def default(self, allow_project_branch=False):
@@ -722,26 +822,110 @@ class Tasks:
                               project_remote=origin.rstrip('/') if origin else None)
         return holder
 
-    def discover(self, reader, directories, explicit, policy):
+    def discover(self, reader, directories, explicit, _policy):
         """후보 이름공간만 탐색하고 이관으로 식별한 혼재 근거는 제외한다."""
-        scopes = dict(candidate_paths=sorted(set(directories)))
-        excluded = reader.discovery(policy or dict(candidate_paths=scopes['candidate_paths'], evidence_paths=['.']))
-        paths = {path.relative_to(reader.project).as_posix() for path in reader.candidate_paths(scopes)}
-        evidence_dirs = [PurePosixPath(folder) / 'evidence' for folder in directories]
-        paths = {path for path in paths if not any(folder in PurePosixPath(path).parents for folder in evidence_dirs)}
+        paths = {path.relative_to(reader.project).as_posix()
+                 for path in reader.candidate_paths(dict(candidate_paths=directories))}
         for relative in explicit:
             path = reader.project / reader.relative(relative)
             if path.is_file():
-                if relative in excluded:
-                    self.fail(f'이관된 공유 근거를 후보로 선택할 수 없습니다: {relative}')
                 paths.add(relative)
+        excluded = reader.discovery(None, selected_paths=paths)
+        explicit_paths = set(explicit)
+        if overlap := sorted(explicit_paths & excluded.keys()):
+            self.fail('이관된 공유 근거를 후보로 선택할 수 없습니다: ' + ', '.join(overlap))
+        paths -= excluded.keys()
+        recognized, _ = reader.discovery_objects(reader.project / relative for relative in sorted(paths))
+        selected_first = recognized.keys() | (paths & explicit_paths)
         result = {}
-        for relative in sorted(paths - set(excluded)):
-            if relative.startswith(('.jal-harness/submission-archive/', '.jal-harness/submissions/')):
+        evidence = set()
+        for relative in sorted(paths, key=lambda path: (path not in selected_first, path)):
+            if relative not in selected_first and relative in evidence:
+                continue
+            if relative.casefold().startswith(('.jal-harness/submission-archive/', '.jal-harness/submissions/')):
                 self.fail(f'제출 기록·보관 경로는 후보로 선택할 수 없습니다: {relative}')
             candidate = reader.candidate(relative)
             result[relative] = {key: candidate[key] for key in ('candidate_path', 'candidate_sha256', 'evidence_files')}
+            evidence.update(entry['path'] for entry in candidate['evidence_files'])
         return result
+
+    def candidate_warnings(self, reader, checkout, directory, selected, policy):
+        """범위 밖 자료는 경로와 바이트만 확인해 인수 미리보기에 표시한다."""
+        scopes = {Path(self.submission.OUTBOX), *(Path(path) for path in (policy or {}).get('candidate_paths', []))}
+        task_root = Path(directory)
+        candidates = {Path(item['candidate_path']) for item in selected}
+        evidence = {Path(entry['path']) for item in selected for entry in item['evidence_files']}
+
+        def safe_info(path):
+            try:
+                reader.relative(path.relative_to(reader.project).as_posix())
+                info = path.lstat()
+            except (self.api.WorkflowError, OSError):
+                return None
+            if not getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return info
+
+        warnings = []
+        for scope in sorted(scopes):
+            root = reader.project / scope
+            if any(parent in scopes for parent in scope.parents) or not safe_info(root):
+                continue
+            for folder, dirs, names in os.walk(root):
+                folder = Path(folder)
+                dirs[:] = [name for name in dirs if safe_info(folder / name)]
+                for name in names:
+                    path = folder / name
+                    relative = path.relative_to(reader.project)
+                    is_evidence = relative in evidence or reader.evidence_path(relative.as_posix())
+                    if relative in candidates or (not is_evidence and
+                            (path.suffix.lower() != '.json' or relative.is_relative_to(task_root))):
+                        continue
+                    info = safe_info(path)
+                    if not info or not stat.S_ISREG(info.st_mode):
+                        continue
+                    reason = '근거 경로이므로 자동 후보에서 제외' if is_evidence else '이번 작업 후보인지 확인 필요'
+                    digest = None
+                    try:
+                        hasher = hashlib.sha256()
+                        with path.open('rb') as stream:
+                            for block in iter(lambda: stream.read(65536), b''):
+                                hasher.update(block)
+                        digest = hasher.hexdigest()
+                    except OSError:
+                        reason += ' (바이트 SHA 확인 불가)'
+                    warnings.append(dict(checkout=checkout, path=relative.as_posix(), sha256=digest, reason=reason))
+        return sorted(warnings, key=lambda item: item['path'])
+
+    def explicit_candidates(self, reader, data, task, paths):
+        """명시 후보의 경로와 다른 작업의 이름공간·편집 소유권을 대조한다."""
+        if not paths:
+            return
+        reserved = {'submissions', 'submission-archive'}
+        claims = load_ownership().active_claims(self.common)
+        tasks = {row['task_id']: row for row in data['tasks']}
+        ancestors = set()
+        parent = task.get('parent_task')
+        while parent in tasks and parent not in ancestors:
+            ancestors.add(parent)
+            parent = tasks[parent].get('parent_task')
+        for relative in paths:
+            path = Path(reader.relative(relative))
+            if reader.evidence_path(relative) or (
+                    path.parts[0].casefold() == '.jal-harness' and len(path.parts) > 1
+                    and path.parts[1].casefold() in reserved):
+                self.fail(f'근거·제출 기록·보관 경로는 후보로 선택할 수 없습니다: {relative}')
+            for other in tasks.values():
+                if other['task_id'] == task['task_id']:
+                    continue
+                owners = [Path(self.submission.OUTBOX) / other['task_id']]
+                delegated = other['task_id'] in ancestors and any(path.is_relative_to(scope) for scope in task['scopes'])
+                if not delegated and not other.get('editing_released'):
+                    owners.extend(Path(scope) for scope in other['scopes'])
+                if any(path.is_relative_to(owner) for owner in owners):
+                    self.fail(f"다른 작업이 소유한 후보 경로입니다: {relative} ({other['task_id']})")
+            for claim in claims:
+                if any(path.is_relative_to(scope) for scope in claim['scope']):
+                    self.fail(f"다른 목표 작업이 소유한 후보 경로입니다: {relative} ({claim['task_id']})")
 
     def work_candidates(self, reader, directories, explicit, policy):
         candidates = self.discover(reader, directories, explicit, policy)
@@ -1049,6 +1233,34 @@ class Tasks:
             if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
                 self.fail(f'정리 직전 보존 자료 변경을 발견해 작업 자원을 보존합니다: {relative}')
 
+    def outbox_cleanup_pending(self, work, material):
+        """Git 정리에서 지워질 ignored outbox 파일의 보존 상태만 확인한다."""
+        approved = {Path(path): digest for path, digest in material.items()}
+        listing = self.git(work, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z',
+                           '--', ':(literal)' + self.submission.OUTBOX + '/').stdout
+        pending = []
+        for relative in sorted(set(listing.split('\0')) - {''}):
+            path, base_path = work / relative, self.base / relative
+            try:
+                self.api.no_symlink_path(path)
+                raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() == approved.get(Path(relative)):
+                    continue
+                self.api.no_symlink_path(base_path)
+                if base_path.is_file() and base_path.read_bytes() == raw:
+                    continue
+                reason = '기준 checkout에 같은 바이트의 보존본이 없는 미선택 자료'
+            except (self.api.WorkflowError, OSError):
+                reason = '원본 또는 보존본의 안전한 경로와 바이트를 확인할 수 없는 자료'
+            pending.append(dict(path=str(path), reason=reason))
+        return pending
+
+    def require_outbox_preserved(self, work, state):
+        if pending := self.outbox_cleanup_pending(work, state.get('material') or {}):
+            state['host_cleanup_ready'] = False
+            reasons = ', '.join(f"{item['path']} ({item['reason']})" for item in pending)
+            self.fail(f'cleanup_pending 상태에서 작업공간을 보존합니다. {reasons}')
+
     def preserved_files(self, reader, material, selected):
         paths = set(material)
         for item in selected:
@@ -1061,15 +1273,20 @@ class Tasks:
 
     def archive_preview(self, operation, details):
         plan = dict(operation=operation, details=details)
-        digest = self.api.digest(plan)
+        # 표시 전용 경고는 이전 빈 목록의 승인 해시 형식을 유지한다.
+        identity = dict(plan, details=dict(details, candidate_warnings=[])) if 'candidate_warnings' in details else plan
+        digest = self.api.digest(identity)
         if getattr(self.args, 'plan_hash_only', False):
             print(digest)
         else:
+            verbose = not getattr(self.args, 'summary', False)
+            if verbose and details['action'] == 'accept':
+                print(json.dumps(plan, ensure_ascii=False, sort_keys=True, indent=2))
             print(f"PLAN_SHA256={digest}")
             print(f"stage={details['action']} HEAD={details['base_head']} "
                   f"push={details['default'] if details['origin'] else '-'} "
                   f"cleanup={len(details['cleanup_targets'])}")
-            if not getattr(self.args, 'summary', False):
+            if verbose and details['action'] != 'accept':
                 print(json.dumps(plan, ensure_ascii=False, sort_keys=True, indent=2))
         return digest
 
@@ -1143,16 +1360,20 @@ class Tasks:
             if task.get('final_approval') and phase in ('push_pending', 'cleanup_pending'):
                 print(json.dumps(task['final_approval'], ensure_ascii=False, indent=2))
                 return
-            return self.approval.pending(self, 'acceptance_pending', task=task['task_id'], phase=phase)
+            return self.stage_pending(task, 'accept')
         if phase == 'accepted':
+            if not self.stage_actor(task, 'accept', self.archive_policy()):
+                return self.stage_pending(task, 'accept')
             work = Path(task['worktree'])
-            source = self.git(work, 'rev-parse', 'HEAD').stdout.strip()
+            source = self.stage_head(work, task['branch'])
+            if not source:
+                return self.stage_pending(task, 'accept', 'worktree_changed')
             error = self.acceptance_error(task, work, source, archive.get('verify_command'))
             if error:
-                return self.approval.pending(self, 'acceptance_evidence_required', task=task['task_id'], **error)
+                return self.stage_pending(task, 'accept', 'acceptance_evidence_required', **error)
         role = 'integrate' if phase == 'accepted' else 'publish'
         if not self.stage_actor(task, role, self.archive_policy()):
-            return self.approval.pending(self, 'assignment_pending', task=task['task_id'], role=role)
+            return self.stage_pending(task, role)
         self.args.stage = role
         self.args.verify_command = json.dumps(archive['verify_command'])
         details = self.archive(inspect_stage=True, inspect_final=True)
@@ -1174,8 +1395,11 @@ class Tasks:
             self.fail('자식 작업이 남아 있습니다.')
         action = self.args.stage
         policy_mode = self.archive_policy()
-        if not inspect_final and self.args.actor != self.stage_actor(task, action, policy_mode):
-            self.fail('이 단계에 배정된 세션만 실행할 수 있습니다.')
+        actor = self.stage_actor(task, action, policy_mode)
+        if not inspect_final and not actor:
+            return self.stage_pending(task, action)
+        if not inspect_final and self.args.actor != actor:
+            return self.stage_pending(task, action, 'assignment_actor_mismatch', requested_actor=self.args.actor)
         approval_required = self.approval.required(task)
         approval_grant = task.get('final_approval', {})
         if approval_required and not inspect_final and action != 'accept':
@@ -1186,7 +1410,10 @@ class Tasks:
                 except ValueError as exc:
                     self.fail(str(exc))
             if approval_grant.get('status') != 'approved':
-                self.fail('최종 사용자 확인 대기: 코디네이터가 final-approval을 실행하세요.')
+                return self.approval.pending(self, 'final_approval_required', task=task['task_id'], stage=action,
+                                             role=action, actor=actor, request_id=approval_grant.get('request_id'),
+                                             next_action=dict(operation='final-approval', actor=task['coordinator'],
+                                                              checkout=str(self.base)))
             if choice:
                 self.fail('지식 선택은 코디네이터의 final-approval 화면에서 확인하세요.')
         if choice and action != 'publish':
@@ -1216,6 +1443,10 @@ class Tasks:
                 state['work_removed_after_preservation'] = True
         else:
             self.fail('정리 단계 이전에 작업 worktree가 없어졌습니다. 근거와 소유권을 보존합니다.')
+        if not inspect_stage and not inspect_final and not member:
+            status = self.approval.stage_host_status(self, task, action, work, source)
+            if status:
+                return self.stage_pending(task, action, status, source_sha=source)
         try:
             argv = json.loads(self.args.verify_command)
         except ValueError:
@@ -1269,6 +1500,9 @@ class Tasks:
         if action == 'accept' and resumable:
             self.fail('통합 후에는 소스 인수를 다시 실행할 수 없습니다.')
         if action == 'integrate' and (stage != 'accepted' or state.get('source') != source):
+            if not inspect_final:
+                code = 'acceptance_evidence_required' if stage == 'accepted' else None
+                return self.stage_pending(task, 'accept', code, source_sha=source)
             self.fail('현재 작업 HEAD의 인수 통과 기록이 필요합니다.')
         group = None
         if getattr(self.args, 'with_task', None) or state.get('pr_group'):
@@ -1294,6 +1528,13 @@ class Tasks:
             if ((action == 'verify' or stage == 'push_pending') and state['integrated'] != base_head
                     and not merges and not (action == 'publish' and grouped_proof and verified == base_head)):
                 self.fail('기록한 통합 HEAD와 현재 기본 브랜치가 일치해야 합니다.')
+            if state.get('integration_intent', {}).get('recovered'):
+                verifier = task.get('workers', {}).get('verify')
+                if not verifier or verifier in (task['coordinator'], state.get('accepted_by'), state.get('integration_actor')):
+                    return self.stage_pending(task, 'verify', 'independent_verification_required')
+                if action == 'publish' and (state.get('verified_by') != verifier
+                                            or state.get('verification', {}).get('exit_code') != 0):
+                    return self.stage_pending(task, 'verify', 'integration_verification_required')
         if action == 'publish' and state.get('verified_head') != state['integrated'] and not grouped_proof:
             self.fail('독립 검증 워커의 통합 HEAD 확인 기록이 필요합니다.')
         if action != 'accept' and state.get('verify_command', argv) != argv:
@@ -1345,13 +1586,15 @@ class Tasks:
                 if member or stage in ('submission_pending', 'cleanup_pending'):
                     self.fail('제품 게시 전에만 새 작업 후보를 선택할 수 있습니다.')
                 knowledge = None
-        outbox = self.submission.OUTBOX
-        directories = sorted(set((policy or {}).get('candidate_paths', []) + [outbox, outbox + '/' + task['task_id']]))
+        self.explicit_candidates(reader, data, task, explicit)
+        directories = [self.submission.OUTBOX + '/' + task['task_id']]
+        pinned_paths = {item['candidate_path'] for item in state.get('candidates', [])}
         work_reader = self.candidate_context(work, origin)
         def discover_work():
             if task.get('handoff_protocol'):
                 return {}, []
-            return self.work_candidates(work_reader, directories, explicit, policy)
+            # 기존 인수에서 고정한 구형 경로는 탐색 범위를 넓히지 않고 재검증한다.
+            return self.work_candidates(work_reader, directories, sorted(set(explicit) | pinned_paths), policy)
         work_items, material_candidates = discover_work() if exists else ({}, [])
         pinned_material = state.get('material') or {}
 
@@ -1455,12 +1698,13 @@ class Tasks:
         if not member:
             details['remote_default_tip'] = self.remote_tip('refs/heads/' + default) if origin else None
         if action == 'accept':
-            prefix = outbox + '/' + task['task_id'] + '/'
-            shared = self.discover(reader, directories, explicit, policy)
-            details['candidate_warnings'] = [
-                dict(checkout=checkout, path=path, sha256=item['candidate_sha256'], reason='이번 작업 후보인지 확인 필요')
-                for checkout, items in [('base', shared), ('worktree', work_items)]
-                for path, item in items.items() if not path.startswith(prefix) and path not in explicit]
+            details['candidate_warnings'] = self.candidate_warnings(reader, 'base', directories[0], selected, policy)
+            if exists:
+                details['candidate_warnings'].extend(
+                    self.candidate_warnings(work_reader, 'worktree', directories[0], selected, policy))
+        if action == 'publish' and exists:
+            if pending := self.outbox_cleanup_pending(work, state.get('material') or {}):
+                details['outbox_cleanup_pending'] = pending
         if scoped:
             details['cleanup_move'] = intended
         if product:
@@ -1577,7 +1821,9 @@ class Tasks:
                 if state['default'] != default or state['origin'] != origin or state['policy_sha256'] != policy_sha256:
                     self.fail('인수 이후 게시 대상이나 정책이 바뀌었습니다.')
                 if grant:
-                    self.approval.authorize_lead(self, task, grant)
+                    waiting = self.approval.authorize_lead(self, task, grant)
+                    if waiting:
+                        return waiting
                     state['integration_actor'] = self.args.actor
                     state['integration_generation'] = task.get('integration_generation', 1)
                     if task.get('portfolio'):
@@ -1616,7 +1862,8 @@ class Tasks:
                     checkpoint("push_pending")
                     return
                 if grant:
-                    self.approval.integrate_local(self, grant['scope'], state, checkpoint)
+                    self.approval.integrate_local(self, grant['scope'], state, checkpoint,
+                                                  recovered=details.get('recovered_integration'))
                     return
                 merged = self.git(self.base, 'merge', '--ff-only' if approved_fast else '--no-edit', source, check=False)
                 if merged.returncode:
@@ -1640,7 +1887,8 @@ class Tasks:
                 state.pop('verified_head', None)
                 checkpoint(stage)
                 key = self.verification_key(self.base, argv, base_head)
-                reuse = (not task.get('handoff_protocol') and not getattr(self.args, 'reverify', False)
+                reuse = (not state.get('integration_intent', {}).get('recovered')
+                         and not task.get('handoff_protocol') and not getattr(self.args, 'reverify', False)
                          and key['reusable'] and source == base_head
                          and state.get('accept_verification') == dict(key, exit_code=0))
                 if not reuse:
@@ -1706,6 +1954,8 @@ class Tasks:
                 self.fail('정리 직전 작업 경로 또는 로컬 ref가 변경되었습니다.')
             if scoped and self.scoped_cleanup(task) != scoped:
                 self.fail('archive_cleanup_intent_changed')
+            if exists:
+                self.require_outbox_preserved(work, state)
             if origin and not member and not grant:
                 self.cleanup_remote(task, state, default)
                 checkpoint('cleanup_pending')

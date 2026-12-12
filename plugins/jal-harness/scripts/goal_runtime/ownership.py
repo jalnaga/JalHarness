@@ -24,17 +24,28 @@ def advise_migration(common):
               file=sys.stderr, flush=True)
 
 
-def check_legacy_start(common, scope):
+def active_claims(common):
     database = store.authority(common)
-    if database.exists():
-        with store.transaction(database, False) as db:
-            validate_claims(db, {"tasks": [{"scopes": scope}]})
+    if not database.exists():
+        return []
+    with store.transaction(database, False) as db:
+        claims = [{key: attempt[key] for key in ("attempt_id", "generation", "task_id", "scope")}
+                  for attempt in store.project_attempts(db) if workers.holds_resources(attempt)]
+        return sorted(claims, key=lambda claim: (claim["attempt_id"], claim["generation"]))
+
+
+def check_legacy_start(common, scope):
+    claims = active_claims(common)
+    for claim in claims:
+        if workers.overlaps(scope, claim["scope"]):
+            raise GoalError(f"ownership_conflict: 목표 작업 {claim['task_id']}의 편집 범위와 겹칩니다. 범위를 조정한 뒤 task-start를 다시 미리보기 하세요.")
+    return claims
 
 
 def verify_database(db, marker):
     project = db.execute("SELECT project_id FROM project").fetchone()
     if project is None or marker.get("project_id") != project[0] or db.execute("PRAGMA user_version").fetchone()[0] != 2:
-        raise GoalError("ownership_recovery_required")
+        raise GoalError("ownership_recovery_required: SQL 정본과 전환 표식이 일치하지 않습니다. 현재 장부와 백업을 보존하고 같은 프로젝트의 SQL 정본을 복구하세요.")
 
 
 def compat_read(common, marker):
@@ -42,7 +53,7 @@ def compat_read(common, marker):
         verify_database(db, marker)
         row = db.execute("SELECT document FROM compatibility WHERE id=1").fetchone()
         if not row:
-            raise GoalError("ownership_recovery_required")
+            raise GoalError("ownership_recovery_required: SQL 등록 목록이 없습니다. 기존 백업과 SQL 정본을 보존하고 전환 기록을 확인하세요.")
         return json.loads(row[0])
 
 
@@ -109,9 +120,11 @@ def validate(tasks, data):
         tasks.fail("중복 소유자 또는 잘못된 소유권 판본입니다.")
     families = {}
     for row in rows:
-        if not row["coordinator"] or not row["scopes"]:
+        if not isinstance(row["coordinator"], str) or not row["coordinator"].strip() or not isinstance(row["scopes"], list) or not row["scopes"]:
             tasks.fail("소유자와 범위를 확인하세요.")
         for area in row["scopes"]:
+            if not isinstance(area, str):
+                tasks.fail(f"잘못된 편집 범위가 있습니다: {row['task_id']}")
             tasks.scope(area)
         ancestors = set()
         parent = row.get("parent_task")
@@ -151,8 +164,11 @@ def migrate(tasks):
     source = backup.read_bytes() if switched else raw
     if hashlib.sha256(source).hexdigest() != digest:
         tasks.fail("원본 바이트가 미리보기와 다릅니다.")
-    data = json.loads(source)
-    validate(tasks, data)
+    try:
+        data = json.loads(source)
+        validate(tasks, data)
+    except (tasks.api.WorkflowError, ValueError, TypeError, KeyError) as error:
+        tasks.fail(f"소유권 장부를 전환할 수 없습니다: {error}. {tasks.registry} 원본을 보존하고 정상 백업의 작업 ID·소유자·범위를 대조한 뒤 다시 미리보기 하세요.")
     rollback = tasks.args.rollback
     print("BACKUP_PATH=" + str(backup))
     plan = tasks.api.preview("ownership-migrate", dict(source=digest, base=str(tasks.base),

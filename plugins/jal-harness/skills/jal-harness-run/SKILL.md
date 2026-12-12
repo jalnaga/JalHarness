@@ -19,6 +19,12 @@ python -B <plugin-root>/scripts/goal-workflow.py <project-git-root> goal.run
 
 별도 리드 배정이 없는 새 작업마다 작업 ID를 하나 정하고 호출 전에 대화에 남긴다. 표준 입력은 UTF-8 JSON으로 직렬화한다. 읽기 전용 산출물에는 `goal_id`와 사용자의 원문 `request`를 보낸다. 파일을 변경하는 요청에는 아래 단일 저장소 필드를 모두 포함하여 등록된 리드 `actor`와 `delivery`를 함께 보낸다. 원문을 셸 명령으로 보간하지 않는다. 동일 작업이 중단되거나 응답이 유실되면 같은 프로젝트·ID·원문과 배정으로 재개한다.
 
+`goal-workflow.py --help`에서 연산을 찾고 `<checkout> <operation> --help`에서 필수 필드, 타입과 예시를 확인한다. 공백·한글·역슬래시가 있는 경로를 전달할 때는 체크아웃 인자를 인용하고 UTF-8로 저장한 요청 파일을 쓸 수 있다.
+
+```powershell
+python -B "<plugin-root>/scripts/goal-workflow.py" "C:\작업 폴더\프로젝트" review.preview --request-file "검토 요청.json"
+```
+
 사용자가 워커별 모델이나 effort를 지정하면 담당 작업과 모델의 대응을 요청 원문에 보존한다. 계획에서 각 작업의 `model`과 `effort`는 선택 사항이다. `effort`를 지정하려면 같은 작업에 `model`을 반드시 명시한다. 요청 최상위의 `model`은 모든 워커에 동일한 모델을 지정할 때 사용한다. 작업별 선택을 생략하면 프로젝트·개인 정책 순서로 적용하며, 정책이 없으면 현재 리드의 에이전트 계열을 사용한다.
 
 로그인된 Codex 또는 Claude Code 세션과 Orca에서 실행할 수 있습니다. 일반 터미널이나 자동화에서는 환경 변수 `JAL_GOAL_HOST`에 `codex`, `claude`, `orca` 중 하나를 지정합니다. 외부 어댑터 `JAL_GOAL_HOST_ARGV`가 있으면 우선 사용합니다. 목표를 재개하면 최초 호스트에서 진행합니다. 대시보드는 대화형 리드에서 열리며 `JAL_GOAL_DASHBOARD_OPEN=1`로 요청하거나 `0`으로 끌 수 있습니다. 대시보드 URL이 출력되면 사용자에게 전달한다. 종료 응답에서 결과표 등 요청한 산출물과 검증 근거를 읽어 보고하고, 보류 상태이면 사유를 전한다. 원격 게시·병합 같은 외부 변경은 별도 승인 범위를 따른다.
@@ -42,10 +48,12 @@ python -B <plugin-root>/scripts/goal-workflow.py <project-git-root> goal.run
 
 3. `goal.resume`과 `goal.snapshot`으로 작업과 실제 워커 상태를 확인한다. 겹치지 않는 직접 배정은 병행할 수 있다. 분리 편집은 계획에 `workspace: "separate"`를 지정한다. 워커는 지정 범위와 필요한 검사를 보고하고 공유 인덱스의 커밋은 리드가 관리한다. 추가 리드는 배정 시작 전에 `review.lead.assign`으로 `lead_id`, `scope`를 등록하고 배정된 하위 worktree에서 자기 범위를 작업한다. 추가 리드는 자기 `actor`, `lead_id`, `head_sha`로 `review.request`를 호출한다. 로컬 검토 대상은 공통 작업 브랜치다.
 4. 로컬 검토에는 `goal_id`, `actor`, `lead_generation`, 재시도용 `operation_id` 및 `review_id`, `head_sha`를 전달한다. `goal.snapshot`의 `review_units`에서 실제 diff, 기준 SHA, 작업 SHA와 결합 검사 SHA를 확인한다. `review.decide`는 `outcome`에 `changes_requested`, `held`, `approved`를 받고 `reason`을 기록한다. 헤드나 대상이 바뀌면 워커 결과는 `review.refresh`, 추가 리드 결과는 `review.request`로 갱신하고 새 diff와 근거를 검토한다. 승인한 결과는 `review.apply`로 공통 브랜치에 반영한다. 분리 브랜치의 로컬 검토 상태와 원격 초안 PR 상태를 각각 확인한다.
+
+   `goal.run`의 로컬 검토 대기는 종료 코드 0과 `status: "waiting_review"`로 반환한다. 이전 `local_review_required:<리뷰 ID>`를 처리하던 호출자는 `code: "local_review_required"`, `reviews`, `next_action`, `resume`을 읽는다. 검토와 반영을 마친 뒤 같은 `goal.run` 요청을 다시 보낸다. 실제 요청·저장소 오류는 기존 `error`와 실패 종료 코드로 구분한다.
 5. 프로젝트의 준비·검사 명령을 기준별 `project_checks`에 계획한다. 승인된 준비 절차는 한 검사 진입점에 포함할 수 있다. 리드는 같은 SHA의 깨끗한 checkout을 확인하거나 `review.checkout`으로 분리한다. `review.preview`에 추가로 `criterion_id`, 검사 `checkout`, 필요한 경로·네트워크 등 `access`를 보내 정확한 argv·저장소·checkout·SHA를 사용자에게 보여 준다. 호스트의 승인 경로에서 해당 검사와 자식 프로세스의 실행 권한을 확인한다. 허용된 범위에서 `review.execute`에 같은 값과 `expect_plan`을 전달한다. 명령 접근 거부·환경 준비 실패·실행기 부재에서는 보류하고 기록한 편집 SHA를 보존한다. 출처가 불분명한 코드나 의존성·실행 훅은 해당 출처를 승인한 격리 실행기에서만 실행한다.
 6. 계획에서 신뢰하는 GitHub 검사 이름과 앱 ID를 `project_checks[].github`의 `name`, `app_id`로 지정할 수 있다. 접근 권한이 있는 리드는 `review.ci`에 기준 ID와 `job_id`를 보내 저장소·SHA·검사·앱·완료 상태를 직접 대조한다. CI가 게시를 요구하면 승인받은 작업 브랜치의 초안만 `delivery.commit`으로 게시한다. 게시 승인이 없는 작업은 로컬 결과와 CI 대기를 기록한다.
 7. 관측한 실행 상태·로그와 실제 충족한 기준을 대조한다. `review.verdict`에 `criterion_id`, `outcome`(`passed`, `failed`, `held`), `evidence_ref`(실행 로그 또는 CI 관측 참조), `reason`을 남긴다. 워커의 성공 문장이나 최종 JSON은 검사 근거로 사용하지 않는다. 수집 성공은 수집 기준에 귀속한다. 통합 결과의 검토를 요청받으면 같은 방식으로 검증하고 기존 작업을 재개한다. Claude의 워커 도구는 Read·Glob·Grep이며 검사 실행은 승인받은 리드 호스트가 담당한다.
-8. 리드는 `notice.publish`에 `recipients`(대상 작업 ID), `body`, `evidence_ref`, `required`를 전달한다. Orca 워커는 실행 중 inbox를 확인한다. 네이티브 워커에는 다음 허용된 턴이나 독립 인수에 미확인 필수 공지를 전달한다. 전달과 근거 있는 확인을 구분하고, 적용이나 유지 판단이 확인된 뒤 후속 작업을 시작한다.
+8. 리드는 `notice.publish`에 `recipients`(대상 작업 ID), `body`, `evidence_ref`, `required`를 전달한다. 필수 공지는 적용이나 근거 있는 유지 판정이 필요하다. 현재 리드가 결과를 직접 확인했다면 `review.notice`에 로컬 검토 공통 필드, `note_id`, `task_id`, `attempt_id`, `disposition`(`applied` 또는 `retained`), 검사 영수증의 `evidence_ref`와 `reason`을 보낸다. 판정은 현재 리드 세대와 해당 시도 및 검토 SHA에 귀속된다. SHA 또는 검사 영수증이 달라지면 새 근거로 확인한다. 일반 노트와 발견은 참고용이며 미응답은 후속 작업과 목표 완료에 영향을 주지 않는다. 수신 시도가 끝나면 미처리 정보 노트는 종결되고 전달과 실제 회신 이력은 `goal.snapshot`에서 조회할 수 있다.
 
 반영된 네이티브 분리 워커의 작업공간은 `review.retire`로 정리할 수 있다. 호스트 종료 여부나 깨끗한 작업공간을 확인할 수 없으면 상태를 보고하고 경로를 보존한다.
 

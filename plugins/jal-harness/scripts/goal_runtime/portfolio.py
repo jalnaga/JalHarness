@@ -727,6 +727,8 @@ def merge(central, feature, actor, rows, lock):
 
 
 def product_progress(state, paths):
+    from . import portfolio_approval
+
     products = {}
     for member in state["members"]:
         key = member["project_id"]
@@ -743,14 +745,26 @@ def product_progress(state, paths):
             if verified:
                 next_stage = {"archived": "complete", "cleanup_pending": "cleanup",
                               "submission_pending": "submit_knowledge"}.get(archive, "publish")
-            approval = state.get("final_approval", {})
-            if state.get("coordinated") and next_stage == "integrate" and approval.get("status") != "approved":
-                next_stage = "final_approval"
-                live = dict(live, reason=approval.get("status", "final_user_confirmation_required"), session=state["actor"])
+            approval_request_id = None
+            stage = portfolio_approval.archive_role(next_stage)
+            if state.get("coordinated") and stage in ("integrate", "verify", "publish"):
+                approval = portfolio_approval.approval_for(state, key)
+                entry = portfolio_approval.approval_entry(approval, member, paths[key], stage)
+                approved = portfolio_approval.confirmed_approval(state, approval, discovery.workflow_api().digest)
+                if not entry or not approved:
+                    next_stage = "final_approval"
+                    reason = approval.get("status", "final_user_confirmation_required")
+                    if reason == "approved":
+                        reason = "approval_scope_changed" if not entry else "approval_receipt_invalid"
+                    elif entry:
+                        approval_request_id = approval.get("request_id")
+                    live = dict(live, reason=reason, session=state["actor"])
             products[key] = dict(merge_sha=merged, verified=verified, archive_status=archive,
                                  verified_by=live.get("verified_by"), verification=live.get("verification"),
                                  next_stage=next_stage, reason=live.get("reason"), session=live.get("session"),
                                  evidence=live.get("evidence"))
+            if next_stage == "final_approval":
+                products[key]["approval_request_id"] = approval_request_id
         except (ValueError, KeyError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
             products[key] = dict(merge_sha=None, verified=False, next_stage=None, reason=str(exc))
     return products

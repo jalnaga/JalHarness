@@ -132,22 +132,49 @@ def latest(state):
 
 def pending_notes(state, task_id):
     return [n for n in state["notes"] if any(
-        r["status"] != "resolved" and r["task_id"] == task_id for r in n["recipients"])]
+        r["status"] != "resolved" and not r.get("closed_at") and r["task_id"] == task_id
+        for r in n["recipients"])]
 
 
 def pending_notices(state, task_id):
-    return [n for n in pending_notes(state, task_id) if n.get("required") is True]
+    from .project_review import missing_notices
+
+    required = [n for n in pending_notes(state, task_id) if n.get("required") is True]
+    if not required:
+        return []
+    attempt = latest(state).get(task_id, {})
+    review = state.get("review_units", {}).get(attempt.get("attempt_id"), {})
+    missing = {row["note_id"] for row in missing_notices(state, review, tasks=[task_id])}
+    return [n for n in required if n["note_id"] in missing]
 
 
-def blocking_notes(state, task_id):
-    return [n for n in pending_notes(state, task_id) if not n.get("notice") or n.get("required")]
+def close_information_notes(state):
+    notes = state.get("notes", [])
+    if not notes:
+        return
+    current = latest(state)
+    attempts = {a["attempt_id"]: a for a in state["attempts"]}
+    for note in notes:
+        if note.get("required") is True:
+            continue
+        for recipient in note["recipients"]:
+            if recipient["status"] == "resolved" or recipient.get("closed_at"):
+                continue
+            delivered = recipient.get("deliveries", {})
+            last_delivery = max(delivered, key=lambda key: delivered[key]["at"], default=None)
+            attempt = attempts.get(last_delivery) or current.get(recipient["task_id"], {})
+            if attempt.get("status") not in ("completed", "failed", "blocked", "cancelled", "superseded"):
+                continue
+            timestamps = (attempt.get("ended_at"), note.get("published_at"), attempt.get("assigned_at"))
+            recipient.update(closed_at=max((t for t in timestamps if t), default=None),
+                             closed_attempt_id=attempt["attempt_id"])
 
 
 def needs_recheck(state, attempt, current):
     if attempt.get("status") != "completed" or attempt["scope"] or "context" not in attempt:
         return False
     initial = {n["note_id"] for n in attempt["context"]["notes"]}
-    if any(n["note_id"] not in initial for n in blocking_notes(state, attempt["task_id"])):
+    if any(n["note_id"] not in initial for n in pending_notices(state, attempt["task_id"])):
         return True
     inputs = attempt["context"]["inputs"]
     return any(e["successor"] == attempt["task_id"] and
@@ -168,7 +195,7 @@ def retire_cancelled(state):
     planned = {task["task_id"] for task in state["tasks"] if task["status"] != "cancelled"}
     for attempt in state.get("attempts", []):
         if attempt["task_id"] not in planned and attempt["status"] == "assigned":
-            attempt["status"] = "cancelled"
+            attempt.update(status="cancelled", ended_at=now())
 
 
 def require_available(state, req, project_attempts, replacing=None):
@@ -204,7 +231,7 @@ def plan_block(state, task, current):
                 from .review_units import result_check
                 complete = result_check(state, before, current[predecessor]) is not None
             if before["status"] == "cancelled" or not complete or (
-                    "run_request" in state and blocking_notes(state, predecessor)):
+                    "run_request" in state and pending_notices(state, predecessor)):
                 return "dependency:" + predecessor
     return None
 
@@ -323,13 +350,16 @@ def mutate(state, op, req, project_attempts):
         for recipient in ids:
             find(state["tasks"], "task_id", recipient)
         identifier = str(uuid4())
-        state["notes"].append(dict(common, note_id=identifier, task_id=attempt["task_id"],
-                                   body=req["body"], evidence_ref=req["evidence_ref"],
-                                   recipients=[dict(task_id=i, status="delivered") for i in ids]))
+        note = dict(common, note_id=identifier, task_id=attempt["task_id"], published_at=now(),
+                    body=req["body"], evidence_ref=req["evidence_ref"],
+                    recipients=[dict(task_id=i, status="delivered") for i in ids])
+        state["notes"].append(note)
         return {"note_id": identifier}
     note = find(state["notes"], "note_id", req["note_id"])
     target = attempt.get("context", {}).get("notice_task", req["task_id"]) if note.get("notice") else req["task_id"]
     recipient = find(note["recipients"], "task_id", target)
+    if recipient.get("closed_at"):
+        raise GoalError("invalid_note_transition")
     if note.get("notice") and attempt["attempt_id"] not in recipient.get("deliveries", {}):
         raise GoalError("notice_delivery_unconfirmed")
     if op == "note.read" and recipient["status"] == "delivered":
@@ -343,6 +373,82 @@ def mutate(state, op, req, project_attempts):
     else:
         raise GoalError("invalid_note_transition")
     return {}
+
+
+def progress(state, updated_at):
+    closed = state.get("status") == "closed"
+    current = latest(state)
+    tasks = [t for t in state["tasks"] if t["status"] != "cancelled"]
+    counts = dict(total=len(tasks), completed=0, running=0, waiting=0, held=0)
+    active, waiting, held = [], [], []
+    reviews = []
+    if state.get("single_repo"):
+        for item in state.get("review_units", {}).values():
+            if item["status"] not in ("applied", "superseded"):
+                reviews.append(item)
+    by_task = {key: item for item in reviews for key in item.get("covered_tasks", [item["task_id"]])}
+    for task in tasks:
+        key = task["task_id"]
+        attempt = current.get(key, {})
+        lifecycle = attempt.get("status")
+        launch = attempt.get("launch_status")
+        review = by_task.get(key, {})
+        if lifecycle == "completed":
+            category, label = "completed", "완료"
+        elif lifecycle in ("failed", "blocked") or launch == "failed" or review.get("status") in ("held", "changes_requested"):
+            category, label = "held", "보류"
+        elif lifecycle == "assigned" and launch == "running":
+            category, label = "running", "실행 중"
+        else:
+            category = "waiting"
+            label = "검토 대기" if review else "호스트 확인 대기" if external_pending(attempt) else "배정 대기"
+        counts[category] += 1
+        row = dict(task_id=key, name=task.get("name", key), status=category, status_label=label)
+        if category == "running":
+            active.append(row)
+        elif category == "held":
+            held.append(row)
+        elif category == "waiting":
+            waiting.append(row)
+
+    latest_checks = {run["criterion_id"]: run for run in state.get("check_runs", [])
+                     if state.get("check_definitions", {}).get(run["criterion_id"], {}).get("definition_id") == run["definition_id"]}
+    manual = next((r for r in latest_checks.values() if r["status"] == "waiting_user"), None)
+    decisions = [d for d in state.get("decisions", []) if d["status"] == "pending"]
+    lead = state.get("lead")
+    reason, actor = None, None
+    selected = active or held or waiting
+    if closed:
+        status, label, selected = "completed", "완료", []
+    elif active:
+        status, label = "running", "실행 중"
+        actor = current[active[0]["task_id"]].get("worker_id")
+    elif manual:
+        status, label = "waiting_user", "사용자 확인 대기"
+        reason, actor = "사용자 인수 판정을 기다리고 있습니다.", manual.get("reviewer") or "사용자"
+    elif any(item["status"] in ("submitted", "approved") for item in reviews):
+        status, label = "waiting_review", "검토 대기"
+        reason, actor = "리드의 로컬 결과 검토 또는 반영을 기다리고 있습니다.", lead
+    elif decisions:
+        status, label = "waiting_lead", "리드 판단 대기"
+        reason, actor = "계속 진행하려면 보류 사항에 대한 리드 판단이 필요합니다.", lead
+    elif held or any(item["status"] in ("held", "changes_requested") for item in reviews):
+        status, label = "held", "보류"
+        reason, actor = "작업 또는 검토 결과의 보류 사유를 확인해야 합니다.", lead
+    elif any(r["status"] == "waiting_environment" for r in latest_checks.values()):
+        status, label = "waiting_environment", "검사 환경 대기"
+        reason, actor = "검사에 필요한 실행 환경이나 장비를 기다리고 있습니다.", lead
+    elif any(external_pending(a) for a in current.values()):
+        status, label = "waiting_host", "호스트 확인 대기"
+        reason, actor = "호스트에서 이전 배정의 상태를 확인해야 합니다.", lead
+    elif tasks and counts["completed"] == counts["total"]:
+        status, label = "waiting_completion", "목표 완료 처리 대기"
+        reason, actor = "리드의 목표 완료 처리를 기다리고 있습니다.", lead
+    else:
+        status, label = "waiting", "실행 대기"
+        reason, actor = "계획 확정 또는 작업 배정을 기다리고 있습니다.", lead
+    return dict(revision=state["revision"], status=status, status_label=label, counts=counts,
+                current_tasks=selected, waiting_reason=reason, next_actor=actor, updated_at=updated_at)
 
 
 def resume(state, page, project_attempts, pending_changes):

@@ -20,8 +20,7 @@ import sys
 import tempfile
 from urllib.parse import unquote
 import uuid
-from dataclasses import dataclass
-
+from dataclasses import dataclass, replace
 
 RESOLVER_PATH = Path(__file__).resolve().parent.parent / "assets/project/.jal-harness/resolve.py"
 RESOLVER_SPEC = importlib.util.spec_from_file_location("jal_harness_update_resolver", RESOLVER_PATH)
@@ -33,41 +32,24 @@ ATTR_SPEC.loader.exec_module(ATTR)
 IGNORE_SPEC = importlib.util.spec_from_file_location("jal_harness_ignore", Path(__file__).resolve().parent / "project_ignore.py")
 IGNORE = importlib.util.module_from_spec(IGNORE_SPEC)
 IGNORE_SPEC.loader.exec_module(IGNORE)
+MANAGED_SPEC = importlib.util.spec_from_file_location("jal_harness_managed_update", Path(__file__).resolve().parent / "managed_update.py")
+MANAGED = importlib.util.module_from_spec(MANAGED_SPEC)
+sys.modules[MANAGED_SPEC.name] = MANAGED
+MANAGED_SPEC.loader.exec_module(MANAGED)
+UpdateError = MANAGED.UpdateError
 
 BUNDLE = ".agents/references"
 MAP_PATH = BUNDLE + "/reference-map.json"
 LOG_PATH = BUNDLE + "/log.md"
-MANAGED_FILES = (
-    "AGENTS.md",
-    "CLAUDE.md",
-    ".agents/references/design-principles.md",
-    ".agents/references/knowledge-system.md",
-    ".agents/references/workflow.md",
-    ".ai_planning/templates/prd.md",
-    ".ai_planning/templates/tasklist.md",
-    ".agents/references/project-guidance.md",
-    ".agents/references/agent-collaboration.md",
-    ".agents/references/worker-task-contract.md",
-    ".agents/references/host-adapters/orca.md",
-    ".agents/references/host-adapters/vscode.md",
-    ".agents/references/host-adapters/claude-code.md",
-    ".agents/references/host-adapters/codex.md",
-)
-PROJECT_MANAGED_FILES = (
-    ".gitignore",
-    "AGENTS.md",
-    "CLAUDE.md",
-    ".ai_planning/templates/prd.md",
-    ".ai_planning/templates/tasklist.md",
-    ".jal-harness/resolve.py",
-)
+MANAGED_FILES = MANAGED.CENTRAL_MANAGED_FILES
+PROJECT_MANAGED_FILES = MANAGED.PROJECT_MANAGED_FILES
 # 0.5.0부터 reference-map.json은 배포하지 않는다. 생성 색인(index.md)은 concept frontmatter로 다시 만든다.
 CENTRAL_CREATE_ONLY = (
     ".jal-harness/projects.json",
     ".jal-harness/central.json",
     LOG_PATH,
 )
-VERSION_FILE = ".jal-harness-version"
+VERSION_FILE = MANAGED.VERSION_FILE
 # 관리 줄바꿈 속성 블록. 병합 대상 관리 파일이 아니라 빠진 규칙 줄만 덧붙이는 보장 대상이다.
 ATTRIBUTES_FILE = ATTR.ATTRIBUTES
 OPTIONAL_TEMPLATES = (".ai_planning/templates/prd.md", ".ai_planning/templates/tasklist.md")
@@ -86,10 +68,6 @@ REQUIRED_COMMON = (
 )
 ARCHIVE_PREFIX = ".ai_planning/archive/"
 DOMAIN_NAME = re.compile(r"[a-z][a-z0-9-]*")
-
-
-class UpdateError(Exception):
-    pass
 
 
 @dataclass(frozen=True)
@@ -119,6 +97,21 @@ class UpdatePlan:
     notes: tuple[str, ...] = ()
     # 이번 계획이 .gitattributes에 새로 더하는 규칙. 적용 후 재checkout 범위를 정한다.
     attribute_rules: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CliUpdate:
+    workspace: Path
+    plan: UpdatePlan
+    git: MANAGED.GitState | None
+    mode: str
+    paths: frozenset[str]
+    recheckout: tuple[Change, ...]
+    dirty: tuple[str, ...]
+
+    @property
+    def commits(self) -> bool:
+        return self.mode == "commit"
 
 
 def read_file(inPath: Path) -> bytes:
@@ -302,11 +295,12 @@ def tree_files(inRoot: Path, inRelative: str) -> list[str]:
     return sorted(found)
 
 
-def tree_digest(inRoot: Path, inRelative: str) -> tuple[str, int]:
+def tree_digest(inRoot: Path, inRelative: str, inOriginal: str | None = None) -> tuple[str, int]:
     checksum = hashlib.sha256()
     files = tree_files(inRoot, inRelative)
     for relative in files:
-        checksum.update(relative.encode("utf-8") + b"\0" + hashlib.sha256((inRoot / relative).read_bytes()).digest())
+        name = relative if inOriginal is None else inOriginal + relative[len(inRelative):]
+        checksum.update(name.encode("utf-8") + b"\0" + hashlib.sha256((inRoot / relative).read_bytes()).digest())
     return checksum.hexdigest(), len(files)
 
 
@@ -895,7 +889,7 @@ class Migration:
             if self.moves:
                 self.conflicts.append("지식 번들 이동은 Git 이력을 보존해야 하므로 중앙이 Git 저장소여야 합니다.")
             return
-        status = subprocess.run(["git", "-C", str(self.root), "-c", "core.quotepath=false", "status", "--porcelain", "-z", "--untracked-files=all"], capture_output=True, check=False)
+        status = MANAGED.git(self.root, "status", "--porcelain", "-z", "--untracked-files=all", check=False)
         if status.returncode != 0:
             self.conflicts.append("중앙 Git 상태를 확인할 수 없습니다.")
             return
@@ -1277,6 +1271,73 @@ def recheckout_after_apply(inWorkspace: Path, inPlan: UpdatePlan) -> None:
         print(f"[확인] {ATTR.keep_notice(keep)}")
 
 
+def cli_update(inWorkspace: Path, inPlan: UpdatePlan, inFilesOnly: bool) -> CliUpdate:
+    state = MANAGED.GitState.read(inWorkspace)
+    mode = "files-only" if state and inFilesOnly else "commit" if state else "non-git"
+    paths = written_paths(inPlan.changes)
+    for move in inPlan.moves:
+        for source in tree_files(inWorkspace, move.source):
+            paths.update((source, move.destination + source[len(move.source):]))
+    recheckout = ()
+    dirty = set()
+    if state:
+        dirty = MANAGED.dirty_paths(inWorkspace, MANAGED.managed_paths(inWorkspace) | paths)
+        if inPlan.attribute_rules:
+            restore, _ = ATTR.recheckout_candidates(inWorkspace, inPlan.attribute_rules, paths)
+            staged = MANAGED.staged_paths(inWorkspace)
+            recheckout = tuple(
+                Change(path, read_file(check_path(inWorkspace, path)), data, "recheckout")
+                for path, data in sorted(restore.items()) if path not in staged
+            )
+    binding = {
+        "mode": mode, "workspace": str(inWorkspace.resolve()), "plan": inPlan.digest,
+        "ref": state.ref if state else None, "head": state.head if state else None,
+        "dirty": sorted(dirty) if mode == "commit" and paths else [],
+        "recheckout": [(c.path, sha(c.current), sha(c.proposed)) for c in recheckout],
+    }
+    digest = hashlib.sha256(json.dumps(binding, sort_keys=True).encode("utf-8")).hexdigest()
+    return CliUpdate(inWorkspace, replace(inPlan, digest=digest), state, mode, frozenset(paths),
+                     recheckout, tuple(sorted(dirty)))
+
+
+def show_cli_update(inUpdate: CliUpdate) -> None:
+    print(f"대상: {inUpdate.workspace}")
+    if inUpdate.commits:
+        print(f"완료 모드: 로컬 관리 전용 커밋 ({inUpdate.git.ref or '분리된 HEAD'} "
+              f"{inUpdate.git.head or '커밋 없음'}).")
+    else:
+        reason = "Git 저장소 없음" if inUpdate.git is None else "--files-only"
+        print(f"완료 모드: 파일만 적용 ({reason}). 파일 변경은 작업 트리에 남습니다.")
+    print("원격 반영 안 함. 원격 반영에는 관리 변경 범위와 대상 ref의 별도 승인이 필요합니다.")
+    show_pending_changes(inUpdate)
+    if inUpdate.git:
+        diagnosis = MANAGED.tracking_diagnosis(inUpdate.workspace, inUpdate.git)
+        if diagnosis:
+            print(f"[확인] {MANAGED.diagnosis_text(diagnosis)} (로컬에 저장된 비교 ref 기준)")
+    show_plan(inUpdate.plan)
+
+
+def show_pending_changes(inUpdate: CliUpdate) -> None:
+    if inUpdate.dirty:
+        print(f"[확인] 기존 미커밋 관리 변경: {', '.join(inUpdate.dirty)}. "
+              "제품 편집과 분리해 검토하고 관리 변경을 별도로 정리한 뒤 다시 미리보세요.")
+
+
+def check_commit_scope(inUpdate: CliUpdate) -> None:
+    if not inUpdate.commits or not inUpdate.paths:
+        return
+    state = inUpdate.git
+    if not state.ref or not state.ref.startswith("refs/heads/") or not state.head:
+        raise UpdateError(f"전용 커밋에는 기존 HEAD가 있는 로컬 브랜치가 필요합니다: {inUpdate.workspace}. "
+                          "파일만 적용하려면 --files-only로 다시 미리보세요.")
+    if inUpdate.dirty:
+        raise UpdateError(f"기존 미커밋 관리 변경이 있습니다: {inUpdate.workspace}: {', '.join(inUpdate.dirty)}. "
+                          "편집을 별도로 정리한 뒤 다시 미리보세요.")
+    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"):
+        if (state.directory / marker).exists():
+            raise UpdateError(f"진행 중인 Git 작업을 마친 뒤 다시 미리보세요: {inUpdate.workspace}: {marker}")
+
+
 def show_plan(inPlan: UpdatePlan) -> None:
     print(f"JalHarness {inPlan.current_version} → {inPlan.target_version}")
     for move in inPlan.moves:
@@ -1323,66 +1384,230 @@ def git_move(inWorkspace: Path, inSource: str, inDestination: str) -> None:
         raise UpdateError(f"git mv에 실패했습니다: {inSource} → {inDestination}: {result.stderr.strip()}")
 
 
+class FileApply:
+    """적용한 파일만 되돌리며 중간에 생긴 사용자 변경은 보존한다."""
+
+    def __init__(self, update: CliUpdate, temporary: Path, stage_moves: bool):
+        self.update = update
+        self.temporary = temporary
+        self.root = update.workspace
+        self.stage_moves = stage_moves
+        self.written = []
+        self.moved = []
+        self.move_contents = {}
+        self.created = []
+
+    def make_parent(self, path: Path) -> None:
+        missing = []
+        parent = path.parent
+        while not parent.exists():
+            missing.append(parent)
+            parent = parent.parent
+        for directory in reversed(missing):
+            directory.mkdir()
+            self.created.append(directory)
+
+    def check(self, relative: str, expected: bytes | None) -> Path:
+        path = check_path(self.root, relative)
+        if read_optional_file(path) != expected:
+            raise UpdateError(f"미리보기 이후 파일이 바뀌었습니다: {path}")
+        return path
+
+    def validate(self) -> None:
+        plan = self.update.plan
+        for move in plan.moves:
+            files = {path: read_file(self.root / path) for path in tree_files(self.root, move.source)}
+            if check_path(self.root, move.destination).exists() or tree_digest(self.root, move.source)[0] != move.digest:
+                raise UpdateError(f"미리보기 이후 이동 대상이 바뀌었습니다: {self.root / move.source}")
+            self.move_contents.update((move.destination + path[len(move.source):], data) for path, data in files.items())
+        for change in (*plan.changes, *self.update.recheckout):
+            self.check(source_of(plan, change.path), change.current)
+
+    def move(self, source: Path, destination: Path) -> None:
+        if self.stage_moves:
+            git_move(self.root, source.relative_to(self.root).as_posix(), destination.relative_to(self.root).as_posix())
+        else:
+            source.rename(destination)
+
+    def write(self) -> None:
+        plan = self.update.plan
+        for move in plan.moves:
+            source = check_path(self.root, move.source)
+            destination = check_path(self.root, move.destination)
+            self.make_parent(destination)
+            if destination.exists() or tree_digest(self.root, move.source)[0] != move.digest:
+                raise UpdateError(f"미리보기 이후 이동 대상이 바뀌었습니다: {source}")
+            self.moved.append(move)
+            self.move(source, destination)
+        for change in (*plan.changes, *self.update.recheckout):
+            if change.current == change.proposed:
+                continue
+            destination = self.check(change.path, change.current)
+            backup = None
+            mode = 0o644
+            if change.current is not None:
+                mode = stat.S_IMODE(destination.stat().st_mode)
+                backup = self.temporary / f"backup-{len(self.written)}"
+                shutil.copy2(destination, backup)
+            if change.proposed is None:
+                self.written.append((change, backup, None))
+                self.check(change.path, change.current).unlink()
+            else:
+                candidate = self.temporary / "candidate"
+                candidate.write_bytes(change.proposed)
+                candidate.chmod(mode)
+                mode_after = stat.S_IMODE(candidate.stat().st_mode)
+                self.make_parent(destination)
+                self.written.append((change, backup, mode_after))
+                os.replace(candidate, self.check(change.path, change.current))
+
+    def verify(self) -> None:
+        changed = {change.path for change, _, _ in self.written}
+        for path, data in self.move_contents.items():
+            if path not in changed:
+                self.check(path, data)
+        for change, _, mode in self.written:
+            destination = self.check(change.path, change.proposed)
+            if mode is not None and stat.S_IMODE(destination.stat().st_mode) != mode:
+                raise UpdateError(f"적용 중 파일 권한이 바뀌었습니다: {destination}")
+
+    def rollback(self) -> list[str]:
+        errors = []
+        for change, backup, mode in reversed(self.written):
+            try:
+                path = check_path(self.root, change.path)
+                if read_optional_file(path) == change.current:
+                    continue
+                destination = self.check(change.path, change.proposed)
+                if mode is not None and stat.S_IMODE(destination.stat().st_mode) != mode:
+                    raise UpdateError(f"동시에 변경된 파일 권한을 보존했습니다: {destination}")
+                if backup is None:
+                    destination.unlink()
+                else:
+                    os.replace(backup, destination)
+            except (OSError, UpdateError) as error:
+                errors.append(str(error))
+        for move in reversed(self.moved):
+            try:
+                source = check_path(self.root, move.source)
+                destination = check_path(self.root, move.destination)
+                if source.exists() and not destination.exists():
+                    continue
+                if source.exists() or tree_digest(self.root, move.destination, move.source)[0] != move.digest:
+                    raise UpdateError(f"동시에 변경된 이동 경로를 보존했습니다: {destination}")
+                self.move(destination, source)
+            except (OSError, UpdateError) as error:
+                errors.append(str(error))
+        for directory in reversed(self.created):
+            try:
+                if directory.is_dir() and not any(directory.iterdir()):
+                    directory.rmdir()
+            except OSError as error:
+                errors.append(str(error))
+        return errors
+
+
+def apply_updates(inUpdates: tuple[CliUpdate, ...], *, inLegacy: bool = False) -> dict[Path, MANAGED.LocalUpdate]:
+    files = []
+    git_updates = {}
+    preserve = set()
+
+    def cleanup(path: Path) -> None:
+        if path not in preserve:
+            shutil.rmtree(path, ignore_errors=True)
+
+    with ExitStack() as stack:
+        try:
+            for update in sorted(inUpdates, key=lambda item: str(item.workspace.resolve())):
+                if not update.paths and not update.recheckout and not update.plan.moves:
+                    continue
+                root = update.workspace
+                stack.enter_context(MANAGED.exclusive_lock(root / ".jal-harness-update.lock"))
+                lock = None
+                if update.git:
+                    lock = stack.enter_context(MANAGED.exclusive_lock(update.git.index.with_name(update.git.index.name + ".lock")))
+                temporary = Path(tempfile.mkdtemp(prefix=".jal-harness-update-", dir=root))
+                stack.callback(cleanup, temporary)
+                entry = FileApply(update, temporary, stage_moves=inLegacy)
+                files.append(entry)
+                if not inLegacy and MANAGED.GitState.read(root) != update.git:
+                    raise UpdateError(f"미리보기 이후 대상 브랜치 또는 HEAD가 바뀌었습니다: {root}")
+                if update.recheckout:
+                    staged = MANAGED.staged_paths(root) & {change.path for change in update.recheckout}
+                    if staged:
+                        raise UpdateError(f"미리보기 이후 줄바꿈 처리 대상이 staging되었습니다: {', '.join(sorted(staged))}")
+                if update.commits and update.paths:
+                    dirty = MANAGED.dirty_paths(root, MANAGED.managed_paths(root) | update.paths)
+                    check_commit_scope(replace(update, dirty=tuple(sorted(dirty))))
+                if (update.commits and update.paths) or update.recheckout:
+                    git_updates[root] = MANAGED.LocalUpdate(root, update.git, lock, temporary)
+                entry.validate()
+            for entry in files:
+                entry.write()
+            for entry in files:
+                update = entry.update
+                git_update = git_updates.get(entry.root)
+                if git_update:
+                    plan = update.plan
+                    paths = update.paths if update.commits else frozenset()
+                    git_update.prepare(paths, plan.current_version, plan.target_version, plan.digest,
+                                       [change.path for change in update.recheckout])
+            for entry in files:
+                entry.verify()
+                if not inLegacy and not entry.update.commits and MANAGED.GitState.read(entry.root) != entry.update.git:
+                    raise UpdateError(f"적용 중 대상 브랜치 또는 HEAD가 바뀌었습니다: {entry.root}")
+            for git_update in git_updates.values():
+                git_update.advance()
+            for git_update in git_updates.values():
+                git_update.install_index()
+        except (OSError, UpdateError, KeyboardInterrupt) as error:
+            failures = []
+            for entry in reversed(files):
+                try:
+                    git_update = git_updates.get(entry.root)
+                    if git_update:
+                        git_update.rollback()
+                    problems = entry.rollback()
+                except (OSError, UpdateError) as rollback_error:
+                    problems = [str(rollback_error)]
+                if problems:
+                    preserve.add(entry.temporary)
+                    failures.extend([f"복구 사본: {entry.temporary}", *problems])
+            if failures:
+                raise UpdateError("적용 실패 후 동시 변경 또는 복구 오류가 있어 관련 파일을 보존했습니다.\n"
+                                  + "\n".join([str(error), *failures])) from error
+            raise UpdateError(f"파일 적용에 실패해 기존 내용을 복원했습니다: {error}") from error
+    return git_updates
+
+
+def apply_cli_updates(inUpdates: tuple[CliUpdate, ...]) -> None:
+    commits = apply_updates(inUpdates)
+    for update in inUpdates:
+        commit = commits.get(update.workspace)
+        if not commit or not commit.commit:
+            show_pending_changes(update)
+        if commit and commit.commit:
+            print(f"[OK] 로컬 관리 전용 커밋 {commit.commit} ({update.git.ref}): {update.workspace}. 원격 반영 안 함.")
+        elif not update.paths and not update.recheckout:
+            print(f"변경할 파일이 없습니다: {update.workspace}")
+        elif update.commits:
+            print(f"[OK] 파일 적용 완료. 커밋할 Git 내용 변경이 없습니다: {update.workspace}")
+        else:
+            print(f"[OK] 파일만 적용했습니다. 변경은 작업 트리에 남습니다: {update.workspace}")
+        if update.recheckout:
+            print(f"[OK] 줄바꿈만 다른 추적 파일 {len(update.recheckout)}개를 인덱스 내용으로 되돌렸습니다.")
+
+
 def apply_plans(inPlans: tuple[tuple[Path, UpdatePlan], ...]) -> None:
-    modified = [(workspace, plan, change) for workspace, plan in inPlans
-                for change in plan.changes if change.current != change.proposed]
-    moves = [(workspace, move) for workspace, plan in inPlans for move in plan.moves]
+    modified = sum(len(written_paths(plan.changes)) for _, plan in inPlans)
+    moves = sum(len(plan.moves) for _, plan in inPlans)
     if not modified and not moves:
         print("변경할 파일이 없습니다.")
         return
-    # 이동·쓰기 전에 미리보기 이후 바뀐 내용이 없는지 모두 확인한다.
-    for workspace, move in moves:
-        if (workspace / move.destination).exists() or tree_digest(workspace, move.source)[0] != move.digest:
-            raise UpdateError(f"미리보기 이후 이동 대상이 바뀌었습니다: {move.source}")
-    for workspace, plan, change in modified:
-        origin = source_of(plan, change.path)
-        if read_optional_file(check_path(workspace, origin)) != change.current:
-            raise UpdateError(f"미리보기 이후 파일이 바뀌었습니다: {change.path}")
-    done_moves = []
-    with ExitStack() as stack:
-        temporary_roots = {}
-        for workspace, _ in inPlans:
-            temporary_roots[workspace] = Path(stack.enter_context(
-                tempfile.TemporaryDirectory(prefix=".jal-harness-update-", dir=workspace)
-            ))
-        replaced = []
-        try:
-            for workspace, move in moves:
-                git_move(workspace, move.source, move.destination)
-                done_moves.append((workspace, move))
-            staged = []
-            for index, (workspace, plan, change) in enumerate(modified):
-                destination = check_path(workspace, change.path)
-                if read_optional_file(destination) != change.current:
-                    raise UpdateError(f"미리보기 이후 파일이 바뀌었습니다: {change.path}")
-                candidate = None
-                if change.proposed is not None:
-                    candidate = temporary_roots[workspace] / f"candidate-{index}"
-                    candidate.write_bytes(change.proposed)
-                    mode = stat.S_IMODE(destination.stat().st_mode) if change.current is not None else 0o644
-                    candidate.chmod(mode)
-                backup = None
-                if change.current is not None:
-                    backup = temporary_roots[workspace] / f"backup-{index}"
-                    shutil.copy2(destination, backup)
-                staged.append((destination, candidate, backup))
-            for destination, candidate, backup in staged:
-                if candidate is None:
-                    destination.unlink()
-                else:
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(candidate, destination)
-                replaced.append((destination, backup))
-        except (OSError, UpdateError) as error:
-            for destination, backup in reversed(replaced):
-                if backup is None:
-                    destination.unlink(missing_ok=True)
-                else:
-                    os.replace(backup, destination)
-            for workspace, move in reversed(done_moves):
-                subprocess.run(["git", "-C", str(workspace), "mv", "--", move.destination, move.source], capture_output=True, check=False)
-            raise UpdateError(f"파일 적용에 실패해 기존 내용을 복원했습니다: {error}") from error
-    print(f"[OK] {len(modified)}개 파일, 이동 {len(moves)}건을 JalHarness {inPlans[0][1].target_version} 기준으로 갱신했습니다.")
+    updates = tuple(CliUpdate(workspace, plan, None, "files-only", frozenset(written_paths(plan.changes)), (), ())
+                    for workspace, plan in inPlans)
+    apply_updates(updates, inLegacy=True)
+    print(f"[OK] {modified}개 파일, 이동 {moves}건을 JalHarness {inPlans[0][1].target_version} 기준으로 갱신했습니다.")
     for workspace, plan in inPlans:
         if plan.attribute_rules:
             recheckout_after_apply(workspace, plan)
@@ -1473,6 +1698,8 @@ def main() -> int:
     parser.add_argument("--knowledge-domain", action="append", metavar="DIR=DOMAIN", help="중앙 루트 OKF 번들을 이주할 도메인(반복 가능)")
     parser.add_argument("--baseline-variant", metavar="LABEL",
                         help="기존 버전 원본을 하나로 정할 수 없을 때 병합 기준 원본 라벨(변형 디렉터리 이름, 보관 baseline은 baseline)")
+    parser.add_argument("--files-only", action="store_true",
+                        help="파일만 적용하고 Git 브랜치와 staging 내용을 보존 (Git 기본값은 로컬 관리 전용 커밋)")
     parser.add_argument("--apply", action="store_true", help="검토한 계획을 적용")
     parser.add_argument("--expect-plan", help="미리보기의 PLAN_SHA256 값")
     args = parser.parse_args()
@@ -1487,19 +1714,22 @@ def main() -> int:
         variant = args.baseline_variant
         plans = (build_registered_plans(workspace, plugin_root, domains, variant) if args.registered
                  else ((workspace, build_plan(workspace, plugin_root, domains, variant)),))
+        updates = tuple(cli_update(target, plan, args.files_only) for target, plan in plans)
+        bound_plans = tuple((update.workspace, update.plan) for update in updates)
         if not args.apply:
-            for target, plan in plans:
-                print(f"대상: {target}")
-                show_plan(plan)
+            for update in updates:
+                show_cli_update(update)
             if args.registered:
-                print(f"GROUP_PLAN_SHA256={group_digest(plans)}")
+                print(f"GROUP_PLAN_SHA256={group_digest(bound_plans)}")
+            for update in updates:
+                check_commit_scope(update)
             return 0
-        expected = group_digest(plans) if args.registered else plans[0][1].digest
+        expected = group_digest(bound_plans) if args.registered else updates[0].plan.digest
         if args.expect_plan != expected:
             raise UpdateError("미리보기 이후 계획이 바뀌었습니다. 다시 미리보기를 실행하세요.")
-        apply_plans(plans)
+        apply_cli_updates(updates)
         return 0
-    except UpdateError as error:
+    except (UpdateError, ATTR.AttributesError, OSError) as error:
         print(f"[ERROR] {error}", file=sys.stderr)
         return 1
 

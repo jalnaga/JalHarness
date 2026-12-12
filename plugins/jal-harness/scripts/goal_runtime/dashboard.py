@@ -24,6 +24,7 @@ OPERATIONS = {
     "worker.reconcile": ("실행", "실행 상태 대조"), "worker.host_observed": ("실행", "호스트 관측"),
     "worker.report": ("실행", "워커 결과 보고"), "note.publish": ("노트", "노트 발행"),
     "note.read": ("노트", "노트 읽음"), "note.respond": ("노트", "노트 응답"),
+    "notice.publish": ("노트", "공지 발행"), "review.notice": ("검토", "필수 공지 판정"),
     "decision.request": ("판단", "리드 판단 요청"), "decision.resolve": ("판단", "판단 완료"),
     "change.intent": ("PR", "병합 요청 접수"), "change.dispatch": ("PR", "병합 실행 요청"),
     "change.merge": ("PR", "병합 결과"), "change.reconcile": ("PR", "병합 대조"),
@@ -195,7 +196,7 @@ def sql_view(db, goal, cursor, after=0, anchor=None):
     project = db.execute("SELECT project_id FROM project").fetchone()[0]
     database = db.execute("PRAGMA database_list").fetchone()[2]
     lock, history, activities, charts = projection_cache(database, project, goal)
-    state = store.snapshot(db, goal, end)
+    state = store.current_state(db, goal) if end == latest else store.snapshot(db, goal, end)
     with lock:
         # 복원된 DB나 이전 읽기 트랜잭션은 해당 시점의 사건 ID로 확인한다.
         boundary = min(end, len(activities))
@@ -268,6 +269,7 @@ def sql_view(db, goal, cursor, after=0, anchor=None):
     checks = criteria(state)
     return dict(goal_id=goal, title=state["title"], lead=state.get("lead"), target_ref=state["target_ref"],
                 final_ref=state.get("final_ref", state["target_ref"]), cursor=end, latest=latest,
+                progress=workers.progress(state, t),
                 observed_at=observed_at.isoformat(timespec="microseconds") if cursor is None else None,
                 pr_materials=reviews, waiting_tasks=waiting, workers=list(team.values()), activity=activity, criteria=checks, chart=chart, waits=queue, history_after=after,
                 criteria_passed=sum(c["status"] == "통과" for c in checks), criteria_total=len(checks),
@@ -328,7 +330,8 @@ def goal_progress(db, state, attempts_in_project):
                         (state["goal_id"], state["cursor"])).fetchone()
     event = json.loads(latest[0])
     outcome = event.get("result") or {}
-    return dict(actions=actions, attempts=attempts, last_result={k: event[k] for k in
+    return dict(progress=workers.progress(state, event["occurred_at"]),
+                actions=actions, attempts=attempts, last_result={k: event[k] for k in
                 ("event_id", "kind", "occurred_at", "actor") if k in event}
                 | {k: outcome[k] for k in ("status", "target_sha", "merge_sha", "exit_code") if k in outcome},
                 references=dict(goal_id=state["goal_id"], cursor=state["cursor"],
@@ -442,7 +445,7 @@ def catalog(db):
     restrictions = {}
     attempts_in_project = list(store.project_attempts(db))
     for goal in goals:
-        state = store.snapshot(db, goal)
+        state = store.current_state(db, goal)
         restricted = knowledge_review.restricted_references(state)
         for observation in state.get("observations", []):
             restricted.update(filter(None, strings(observation.get("restricted_evidence", []))))

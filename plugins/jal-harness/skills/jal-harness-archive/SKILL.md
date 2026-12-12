@@ -9,9 +9,9 @@ description: Archive a registered JalHarness project task when the user explicit
 
 ## 신규 작업의 최종 확인
 
-1. 인수 역할의 실제 검사와 UAT 판정을 기록한다. 필수 수동 검사의 통과 실행은 `--uat-run <run_id>`로 지정한다. 필수 UAT가 없으면 `--uat not-required`를 사용한다. 게시할 산출물은 `--artifact <상대 경로>`로 해시를 인수 범위에 고정한다.
+1. `final-approval`로 기존 인수의 재사용 가능 여부를 조회한다. `assignment_pending`이면 `next_action`의 checkout·코디네이터·배정 명령을 확인한다. 작업 worktree에서 독립 호스트 세션을 시작하거나 이미 준비된 세션을 찾고, 실제 세션 ID를 사용해 배정 미리보기와 적용을 진행한다. `acceptance_pending`이면 이미 배정한 세션에서 인수하며 같은 역할을 다시 시작하지 않는다. `acceptance_evidence_required`이면 현재 소스・검증 명령과 표시된 부족한 근거를 대조한다. 필수 수동 검사의 통과 실행은 `--uat-run <run_id>`로 지정한다. 필수 UAT가 없으면 `--uat not-required`를 사용한다. 게시할 산출물은 `--artifact <상대 경로>`로 해시를 인수 범위에 고정한다.
 2. 코디네이터가 `final-approval <base> --task <id> --actor <session>`을 실행한다. 수동 outbox 후보나 호스트 정리 옵션이 있으면 `--candidate`와 `--retain-resources`를 사용한다. 승인 밖 자료는 화면에 표시한 `--knowledge-decision once|persist|defer` 중 사용자가 정한 선택으로 확인을 준비한다. 지속 공유에 포함할 확정 노트 종류는 `--persist-note-candidates`, 수동 후보와 근거 디렉터리는 `--persist-candidate-path` 및 `--persist-evidence-path`로 지정한다.
-3. 확인 ID, 저장소, 대상 ref·SHA, 병합 방법·순서, push, 후보·참조 해시와 정리 자원을 한 번에 보여 준다. `approval_host_unconfigured`와 `approval_host_failed`는 같은 요청을 보존한다. 연결을 복구하면 같은 명령으로 `awaiting_user`와 사용자 응답을 조회한다. 보류 또는 거절한 동일 범위는 사용자가 다시 확인을 요청한 경우 `--reopen`으로 연다.
+3. 확인 ID, 저장소, 실제 변경 범위, 대상 ref·SHA, 병합 방법·순서, push, 후보·참조 해시와 정리 자원을 같은 사용자 대화에 보여 준다. 실제 사용자의 명확한 진행 지시는 당시 표시를 호스트가 대조할 때 재사용한다. 모호한 지시는 `next_action.confirmation`으로 한 번 확인한다. `approval_host_unconfigured`와 `approval_host_failed`는 같은 요청을 보존한다. 연결을 복구하면 같은 명령으로 `awaiting_user`와 사용자 응답을 조회한다. 보류 또는 거절한 동일 범위는 사용자가 다시 확인을 요청한 경우 `--reopen`으로 연다. `managed_update_approval_required`이면 표시된 관리 커밋을 제품 소스에서 분리하거나 별도 승인에 따라 관리 업데이트를 먼저 게시한다.
 4. 등록된 통합 담당 리드가 확인된 범위의 integrate를 실행한다. 호스트에 같은 리드 세션을 먼저 조회한다. 종료·편집 중단과 재개 불가가 확인되면 코디네이터가 `task-lead-transfer <base> --task <id> --actor <session> --expected-generation <n> --successor <session>`으로 통합 역할을 넘긴다. 성공한 accept의 검증 조건과 승인 범위가 그대로면 인수·확인을 반복하지 않는다.
 5. 실제 통합 SHA 검증 뒤 publish를 실행한다. 단계별 미리보기와 적용에 기존 범위의 `--candidate`와 `--retain-resources`를 일치시킨다. `submission_pending`에서 자료 범위가 달라졌으면 제품 SHA를 유지하고 `final-approval`로 미완료 범위만 확인한다. 원격 작업 브랜치는 보존한다.
 
@@ -31,7 +31,7 @@ description: Archive a registered JalHarness project task when the user explicit
 
 ## 배정과 실행
 
-코디네이터는 `configure <project> resolve`로 모델·effort를 결정하고 실제 호스트 세션 ID와 확인된 설정을 기록한다. 등록된 코디네이터와 리드는 고정한다. 기본 judgment_only에서는 독립 인수 판단 후 코디네이터가 기계적인 단계를 실행한다. always 정책에서는 각 단계의 독립 세션을 사용한다. never 정책에서도 기존 작업 소유권을 확인한다.
+코디네이터는 `configure <project> resolve`로 모델·effort를 결정하고 실제 호스트 세션 ID와 확인된 설정을 기록한다. 등록된 코디네이터와 리드는 고정한다. 기본 judgment_only에서는 인수와 신규 승인 작업의 통합 후 검증에 독립 세션을 배정한다. always 정책에서는 각 단계의 독립 세션을 사용한다. never 정책에서도 기존 작업 소유권을 확인한다. 수동 병합 결과를 승계한 경우에는 별도 검증 세션이 필요하다.
 
 이전 묶음 승인 단일 작업은 `archive <base> --task <id> --stage all --actor <coordinator> --verify-command '<JSON argv>'` 미리보기로 빠른 경로 조건을 확인한다. UAT가 있으면 실제 통과 근거를 확인하고 `--uat passed`, 요구된 UAT가 없으면 `--uat not-required`를 지정한다. 승인된 범위와 해시가 일치하면 같은 옵션으로 적용한다.
 
@@ -70,6 +70,8 @@ python scripts/project-workflow.py archive <base> --task <id> --stage <stage> --
 ## 중단 후 재개와 정리
 
 `task-status <base> --json`에서 상태를 읽는다. **push_pending**이면 기록한 통합 SHA에 대한 검증의 유무를 확인하여 verify 또는 publish부터 재개한다. **submission_pending**이면 이미 게시한 제품 SHA·PR과 미완료 자료의 경로·SHA256을 확인한다. 신규 작업은 같은 영수증으로 재시도하고 바뀐 범위는 최종 확인에 올린다. 이전 묶음 승인에서 공유 선택이 남아 있다면 사용자 응답으로 publish에 `--knowledge-decision <선택>`을 붙여 미리보고 적용한다. 보류 또는 무응답 시 원본과 근거를 보존한다.
+
+이미 수동으로 로컬 병합했다면 `task-status`의 `manual_integration_recovery_ready`와 실제 기본 HEAD를 대조한다. 등록된 통합 담당자가 `archive --stage integrate`에서 기존 승인·인수와 실제 기본 ref를 확인한다. 승인한 fast-forward SHA이거나 승인된 기본과 소스의 두 부모 및 병합 트리가 일치하면 통합 SHA를 기록한다. 그 SHA는 독립 `verify`가 확인한 뒤 게시한다. 계보나 근거가 다르면 `manual_integration_evidence_required` 또는 범위 변경 진단을 확인하고 기존 기록과 자원을 보존한다.
 
 **cleanup_pending**에서는 기준 checkout의 보존 자료와 호스트 정리 준비 상태(`host_cleanup_ready`)를 확인한다. 준비가 확인된 뒤 사용 중인 세션을 이동·종료하고 사용자 프로세스를 확인한다. 삭제 직전 등록 소유자·정규화된 절대 경로·브랜치 tip을 대조하고 두 checkout이 깨끗하며 소스가 통합 HEAD의 조상인지 확인한다. 불일치·사용 중·미병합이면 자원과 재개 사유를 남긴다. 호스트 관리 worktree, 브랜치, 전용 workspace 폴더는 소유 호스트의 관리 도구로 정확한 해당 자원만 정리한다. 재귀 와일드카드 삭제를 금지하고 기준 checkout, 공유 상위 폴더·ref, 다른 작업을 보존한다. 코디네이터는 등록·경로·브랜치 제거와 다른 작업 보존을 확인한 뒤 `task-release <base> --task <id> --coordinator <session>`을 미리보고 같은 해시로 적용하여 해당 소유권 해제를 확인한다.
 

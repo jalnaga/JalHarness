@@ -20,6 +20,8 @@ OPERATIONS = {
     "review.execute": ("review_id", "head_sha", "criterion_id", "checkout", "access", "expect_plan"),
     "review.ci": ("review_id", "head_sha", "criterion_id", "job_id"),
     "review.verdict": ("review_id", "head_sha", "criterion_id", "outcome", "evidence_ref", "reason"),
+    "review.notice": ("review_id", "head_sha", "note_id", "task_id", "attempt_id", "disposition",
+                      "evidence_ref", "reason"),
     "review.decide": ("review_id", "head_sha", "outcome", "reason"),
     "review.apply": ("review_id", "head_sha"),
     "review.retire": ("review_id", "head_sha"),
@@ -255,6 +257,20 @@ def run_check(path, plan):
                 log_ref=str(log), log_sha256=digest)
 
 
+def verify_run(evidence, outcome):
+    if not evidence or evidence["status"] != "completed":
+        raise GoalError("unobserved_verification")
+    if evidence["source"] == "github_ci":
+        if outcome == "passed" and evidence["conclusion"] != "success":
+            raise GoalError("verification_failed")
+    else:
+        if outcome == "passed" and evidence["exit_code"] != 0:
+            raise GoalError("verification_failed")
+        with Path(evidence["log_ref"]).open("rb") as stream:
+            if file_digest(stream, "sha256").hexdigest() != evidence["log_sha256"]:
+                raise GoalError("verification_log_changed")
+
+
 def check_verdict(item, req):
     key = req["criterion_id"]
     workers.find(item["criteria"], "criterion_id", key)
@@ -263,29 +279,79 @@ def check_verdict(item, req):
     if req["outcome"] not in ("passed", "failed", "held"):
         raise GoalError("invalid_verdict")
     if req["outcome"] != "held":
-        if not evidence or evidence["status"] != "completed":
-            raise GoalError("unobserved_verification")
-        if evidence["source"] == "github_ci":
-            if req["outcome"] == "passed" and evidence["conclusion"] != "success":
-                raise GoalError("verification_failed")
-        else:
-            if req["outcome"] == "passed" and evidence["exit_code"] != 0:
-                raise GoalError("verification_failed")
-            with Path(evidence["log_ref"]).open("rb") as stream:
-                if file_digest(stream, "sha256").hexdigest() != evidence["log_sha256"]:
-                    raise GoalError("verification_log_changed")
+        verify_run(evidence, req["outcome"])
     return {k: req[k] for k in ("outcome", "evidence_ref", "reason", "actor", "lead_generation")}
+
+
+def notice_evidence(item, evidence_ref):
+    target = item.get("candidate_sha", item.get("head_sha"))
+    for runs in item.get("runs", {}).values():
+        for run in runs:
+            if (run.get("log_ref", run.get("evidence_ref")) != evidence_ref or run.get("target_sha") != target
+                    or run.get("attempt_id") != item.get("attempt_id")):
+                continue
+            try:
+                verify_run(run, "passed")
+            except (GoalError, OSError):
+                continue
+            return run
+    return None
+
+
+def missing_notices(state, item, *, tasks=None):
+    if tasks is None:
+        tasks = item.get("covered_tasks", [item.get("task_id")])
+    current = workers.latest(state)
+    target = item.get("candidate_sha", item.get("head_sha"))
+    pending = []
+    for key in tasks:
+        attempt_id = current.get(key, {}).get("attempt_id")
+        for note in workers.pending_notes(state, key):
+            if note.get("required") is not True:
+                continue
+            entry = dict(note_id=note["note_id"], task_id=key, attempt_id=attempt_id,
+                         head_sha=item.get("head_sha"), target_sha=target)
+            if any(all(verdict.get(field) == value for field, value in entry.items()) and
+                   verdict["lead_generation"] == state["lead_generation"] and verdict["actor"] == state["lead"] and
+                   notice_evidence(item, verdict["evidence_ref"]) for verdict in item.get("notice_verdicts", [])):
+                continue
+            pending.append(dict(entry, reason="현재 검토 결과에 대한 필수 공지 판정과 검사 근거가 필요합니다."))
+    return pending
+
+
+def review_notice(state, item, req):
+    key = req["task_id"]
+    attempt = workers.latest(state).get(key, {})
+    if (key not in item.get("covered_tasks", [item["task_id"]]) or attempt.get("attempt_id") != req["attempt_id"]
+            or (item.get("attempt_id") and item["attempt_id"] != req["attempt_id"])):
+        raise GoalError("notice_attempt_mismatch")
+    if req["disposition"] not in ("applied", "retained"):
+        raise GoalError("invalid_note_disposition")
+    if not any(n["note_id"] == req["note_id"] and n.get("required") is True
+               for n in workers.pending_notes(state, key)):
+        raise GoalError("required_notice_not_pending")
+    if not notice_evidence(item, req["evidence_ref"]):
+        raise GoalError("unobserved_verification", field="evidence_ref", head_sha=item["head_sha"],
+                        expected="현재 검토 SHA에서 성공했고 확인할 수 있는 검사 영수증")
+    result = {k: req[k] for k in (*OPERATIONS["review.notice"], "actor", "lead_generation")}
+    result.update(target_sha=item.get("candidate_sha", item["head_sha"]), recorded_at=workers.now())
+    verdicts = item.setdefault("notice_verdicts", [])
+    verdicts[:] = [v for v in verdicts if (v["note_id"], v["task_id"]) != (req["note_id"], key)]
+    verdicts.append(result)
+    return result
 
 
 def decide(state, item, req):
     if req["outcome"] not in ("approved", "changes_requested", "held") or item["status"] == "applied":
         raise GoalError("invalid_review_decision")
     if req["outcome"] == "approved":
-        if (any(workers.pending_notices(state, key) for key in item.get("covered_tasks", [item["task_id"]])) or any(
+        pending = missing_notices(state, item)
+        checks = [c["criterion_id"] for c in item["criteria"] if (
                 item["verdicts"].get(c["criterion_id"], {}).get("outcome") != "passed" or
-                item["verdicts"][c["criterion_id"]]["lead_generation"] != state["lead_generation"]
-                for c in item["criteria"])):
-            raise GoalError("required_review_evidence_missing")
+                item["verdicts"][c["criterion_id"]]["lead_generation"] != state["lead_generation"])]
+        if pending or checks:
+            raise GoalError("required_review_evidence_missing", review_id=item["review_id"], head_sha=item["head_sha"],
+                            pending_notices=pending, pending_checks=checks)
         item["approved_generation"] = state["lead_generation"]
     item.update(status=req["outcome"], decision=dict(actor=req["actor"], reason=req["reason"], at=workers.now()))
 
@@ -348,9 +414,10 @@ def request_lead_review(work, state, req):
 def integrate(path, work, req, state, item):
     if item["status"] == "applied":
         return item
-    if item["status"] != "approved" or item["approved_generation"] != state["lead_generation"] or any(
-            workers.pending_notices(state, key) for key in item.get("covered_tasks", [item["task_id"]])):
-        raise GoalError("local_review_approval_required")
+    pending = missing_notices(state, item)
+    if item["status"] != "approved" or item["approved_generation"] != state["lead_generation"] or pending:
+        raise GoalError("local_review_approval_required", review_id=item["review_id"], head_sha=item["head_sha"],
+                        pending_notices=pending)
     candidate, target = item["candidate_sha"], changes.tip(work, state["target_ref"])
     if not item["direct"] and target != candidate:
         if target != item["target_sha"] or not clean(work) or any(
@@ -501,6 +568,12 @@ def execute(checkout, op, req):
             for root in v if isinstance(v, list) else (None,):
                 text(root)
                 workers.path_parts(root)
+        elif k == "access":
+            try:
+                text(v)
+            except GoalError as exc:
+                raise GoalError("invalid_request", field="access", expected="비어 있지 않은 문자열 (string)",
+                                correction="접근 범위를 설명하는 문자열을 입력하세요.", example="read-only") from exc
         else:
             text(v)
     path = store.database_path(checkout)
@@ -576,6 +649,9 @@ def execute(checkout, op, req):
                 if item["status"] == "approved":
                     item["status"] = "submitted"
                 result = item
+            elif op == "review.notice":
+                checked_head(work, state, item)
+                result = review_notice(state, item, req)
             elif op == "review.decide":
                 checked_head(work, state, item)
                 decide(state, item, req)
@@ -587,9 +663,10 @@ def execute(checkout, op, req):
             latest = store.current_state(db, req["goal_id"])
             if (latest["revision"] != state["revision"] or latest["lead_generation"] != state["lead_generation"]):
                 raise GoalError("review_state_changed")
-            if op in ("review.decide", "review.apply") and result.get("status") in ("approved", "applied") and any(
-                    workers.pending_notices(latest, key) for key in result.get("covered_tasks", [result["task_id"]])):
-                raise GoalError("required_notice_pending")
+            if op in ("review.decide", "review.apply") and result.get("status") in ("approved", "applied"):
+                pending = missing_notices(latest, result)
+                if pending:
+                    raise GoalError("required_notice_pending", pending_notices=pending)
             for section in ("review_units", "additional_leads", "lead_results"):
                 if section in state:
                     latest[section] = state[section]
