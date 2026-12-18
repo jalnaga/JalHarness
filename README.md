@@ -1,6 +1,6 @@
 # JalHarness
 
-JalHarness 0.7.1은 Codex와 Claude Code에서 프로젝트 준비, 읽기 전용 진단, 목표 실행, 아카이빙을 돕는 네 개의 독립 스킬을 제공합니다. 스킬은 호스트의 작업 공간·세션 기능, Git과 프로젝트의 기존 실행 방법을 사용합니다.
+JalHarness 0.7.2은 Codex와 Claude Code에서 프로젝트 준비, 읽기 전용 진단, 목표 실행, 아카이빙을 돕는 네 개의 독립 스킬을 제공합니다. 스킬은 호스트의 작업 공간·세션 기능, Git과 프로젝트의 기존 실행 방법을 사용합니다.
 
 [릴리스](https://github.com/jalnaga/JalHarness/releases) · [변경 이력](CHANGELOG.md)
 
@@ -92,6 +92,10 @@ jalsearch search "선택 복원"
 이미 지식 문서가 있다면 초기화할 때 `--knowledge docs/knowledge`처럼 실제 폴더를 지정합니다. 초기화된 중앙 저장소를 연결하려면 `jalknowledge link ../Wiki`를 실행합니다. 사용자별 중앙 경로 등록은 같은 중앙을 사용하는 모든 프로젝트에 적용됩니다.
 
 Run을 실행하면 에이전트가 작업 범위 안에서 먼저 검색하고 관련 사례를 검증에 반영합니다. 완료 시 재사용할 경험을 프로젝트에 기록하고 Archive에서 중복과 반례를 검토합니다. 중앙 편집 권한이 있는 경우에만 공통 원칙을 갱신합니다. 검색 도구가 없으면 허용된 Markdown과 Git 이력을 직접 확인합니다.
+
+### 정류와 중앙 검토
+
+JalKnowledge와 JalSearch 0.3.0 이상에서는 Run이 기존 기록을 다시 확인하고 Archive가 중복 후보와 원본을 대조합니다. 대표 문서는 기본 검색에서, 사본과 퇴역 기록은 `jalsearch --include-history search "선택 복원"`에서 확인합니다. 중앙 전달 권한이 있으면 Archive가 프로젝트 식별자·경로·해시를 연결된 중앙의 로컬 검토 목록에 기록합니다. 중앙 루트에서 `jalknowledge review`로 검토 대상을 확인하세요.
 
 ## 스킬 하나만 사용하기
 

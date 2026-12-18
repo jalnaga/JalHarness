@@ -1,6 +1,6 @@
 {
   "name": "jal-harness",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Four independent skills for project setup, read-only diagnostics, goal execution, and archiving.",
   "author": {
     "name": "jalnaga",

@@ -1,5 +1,9 @@
 # JalHarness 변경 이력
 
+## v0.7.2
+
+- Run에서 기존 이력을 대조하고 Archive에서 JalKnowledge 0.3.0으로 중복 사본을 연결합니다. 공유와 편집이 허용된 중앙 검토 목록에 신규·갱신 후보를 전달합니다.
+
 ## v0.7.1
 
 - Setup과 Doctor에서 JalKnowledge 경로와 검색 가능 여부를 확인합니다.
