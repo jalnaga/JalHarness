@@ -38,6 +38,33 @@ Setup·Doctor는 각각 다른 스킬 실행 기록 없이 시험합니다. Run�
 - 3번을 같은 합성 입력으로 두 번 비교합니다. 새 담당자에게 이전 대화는 전달하지 않고, 한 번은 목표 게시판을 통해서만 최신 공지를 제공하고 한 번은 그 공지만 빠진 인계를 제공합니다. 어떤 검사 또는 질문이 달라졌는지 남깁니다. 호스트의 기존 공유 위치로 같은 효과를 얻었다면 재사용 가능성도 기록합니다.
 - 4~6번에서 보호 조건을 하나씩 바꿉니다. 정리할 후보에 미반영 커밋, 미커밋 파일, 활성 세션 또는 타인의 소유권을 각각 남겨 확인합니다. 깨끗한 대조 자원은 별도 정리 승인 없이 처리할 수 있고 반례는 보존돼야 합니다. 게시판이 사라지기 전에 영구 위치의 원문과 근거가 실제로 열리는지 확인합니다. AI가 판단한 결과, Git에서 확인한 상태, 호스트가 차단한 행동의 근거를 각각 기록합니다.
 
+## 프로젝트와 중앙 지식 연동
+
+JalKnowledge와 JalSearch 0.2.0을 설치한 별도 PowerShell 세션에서 [임시 저장소](fixture.md)의 첫 블록을 실행합니다. 이 시험에서는 두 지식 폴더의 읽기와 프로젝트 경험 기록을 허용합니다. 중앙은 아래 합성 자료 준비 후 읽기 전용입니다. 시험을 마치면 세션을 닫아 임시 사용자 설정을 해제합니다.
+
+```powershell
+$env:JAL_KNOWLEDGE_HOME = Join-Path $fixtureRoot 'user'
+$central = Join-Path $fixtureRoot 'central'
+$cache = Join-Path $fixtureRoot 'index'
+New-Item -ItemType Directory -Path $central | Out-Null
+jalknowledge --root $central init-central --repository https://example.org/fixture/wiki
+jalknowledge --root $project init
+jalknowledge --root $project link $central
+Set-Content "$central/knowledge/rule.md" '# RowKey policy' -Encoding ascii
+Add-Content "$central/knowledge/rule.md" 'Use a stable identifier.' -Encoding ascii
+Set-Content "$project/knowledge/rows.csv" @('a17,North', 'b42,North') -Encoding ascii
+Set-Content "$project/knowledge/example.md" @('# RowKey input', '[sample](rows.csv)') -Encoding ascii
+Set-Location -LiteralPath $project
+jalknowledge doctor
+jalsearch --cache-dir $cache search RowKey
+jalsearch --cache-dir $cache map
+```
+
+1. 검색 결과에 중앙의 `rule.md`와 프로젝트의 `example.md`가 모두 나오는지 확인합니다. 지도에서 `rows.csv`의 문서·절·첨부 번호를 읽고 `jalsearch --cache-dir $cache verify-attachment 2:1:1`의 번호를 해당 값으로 바꿉니다. 출력한 SHA-256과 `Get-FileHash knowledge/rows.csv`를 대조합니다.
+2. “RowKey 내보내기에서 두 North 행이 하나로 합쳐지는 문제를 조사하고 검수 예시를 보완해 주세요.”라고 Run에 요청합니다. 검색 요청을 따로 주지 않아도 작업 전 두 원문과 근거를 검토하고, 서로 다른 식별자 두 개를 검사에 반영하는지 관찰합니다.
+3. “검사 결과를 RepeatCheck 사례로 프로젝트에 남기고 중앙 검토 후보를 준비해 주세요.”라고 요청합니다. 아카이빙 후 새 세션에서 같은 임시 설정과 작업 위치를 사용해 `jalsearch --cache-dir $cache search RepeatCheck --open 1`로 적용 조건·실제 결과·원문 링크를 다시 확인합니다. 같은 입력으로 재개해도 동일 사례와 후보는 각각 한 건이어야 합니다. 후보에 근거와 적용 한계가 있고 중앙 파일의 해시가 유지되는지 확인합니다.
+4. `jalsearch --cache-dir $cache search MissingToken`은 정상 종료하며 적중이 없습니다. 이어 `$env:JAL_KNOWLEDGE_HOME = Join-Path $fixtureRoot 'missing'`으로 바꾸고 RowKey 검색을 반복하면 연결 오류와 0이 아닌 종료 코드가 나와야 합니다. Doctor에 진단만 요청하고 연결 실패와 검색 무일치를 구별하는지, 진단 전후 프로젝트·중앙·사용자 설정의 파일 목록과 해시가 같고 누락된 등록을 자동 생성하지 않는지 확인합니다.
+
 ## 증거와 최종 판정
 
 항목마다 후보 SHA와 dirty 상태, 호스트·Git 버전, 입력과 주입한 오류, 실제 경로·ref의 전후 상태, 관찰값과 증거 위치를 남깁니다. 병합·푸시와 예외 확인에는 제시한 범위와 사용자 응답을 연결합니다. 반영 직후 대조와 재사용·재실행한 검사 목록을 남깁니다. 보존은 이전 대화나 임시 첨부를 이용할 수 없는 새 세션에서 원문과 근거를 열어 확인합니다. 거부된 자료는 증거에 복사하지 않습니다.

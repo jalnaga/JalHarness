@@ -1,6 +1,6 @@
 # JalHarness
 
-JalHarness 0.7.0은 Codex와 Claude Code에서 프로젝트 준비, 읽기 전용 진단, 목표 실행, 아카이빙을 돕는 네 개의 독립 스킬을 제공합니다. 스킬은 호스트의 작업 공간·세션 기능, Git과 프로젝트의 기존 실행 방법을 사용합니다.
+JalHarness 0.7.1은 Codex와 Claude Code에서 프로젝트 준비, 읽기 전용 진단, 목표 실행, 아카이빙을 돕는 네 개의 독립 스킬을 제공합니다. 스킬은 호스트의 작업 공간·세션 기능, Git과 프로젝트의 기존 실행 방법을 사용합니다.
 
 [릴리스](https://github.com/jalnaga/JalHarness/releases) · [변경 이력](CHANGELOG.md)
 
@@ -78,6 +78,20 @@ claude plugin list --json
 Codex에서는 입력창에 `$`를 입력해 스킬 목록에서 `jal-harness:jal-harness-<role>`을 찾으세요. Claude Code에서는 `/jal-harness:jal-harness-<role>`로 호출하세요. `<role>`은 표의 `setup`, `doctor`, `run`, `archive` 중 하나입니다.
 
 Run은 사용자가 확인한 작업 범위 안에서 후보와 검증 근거를 준비합니다. Archive는 기존 공유 정책에 맞게 근거를 보존하며 기본 브랜치 병합과 원격 푸시는 후보와 실제 대상을 각각 확인한 뒤 진행합니다. 배정·권한·승인·정리는 호스트가 제공하는 실제 기능으로 확인합니다.
+
+## 프로젝트와 중앙 지식 활용
+
+[JalKnowledge 0.2.0](https://github.com/jalnaga/JalKnowledge/releases/tag/v0.2.0)과 [JalSearch 0.2.0](https://github.com/jalnaga/JalSearch/releases/tag/v0.2.0)을 설치하면 네 스킬에서 프로젝트와 중앙 지식을 함께 사용할 수 있습니다. 새 프로젝트에서 다음과 같이 시작합니다.
+
+```sh
+jalknowledge init
+jalknowledge doctor
+jalsearch search "선택 복원"
+```
+
+이미 지식 문서가 있다면 초기화할 때 `--knowledge docs/knowledge`처럼 실제 폴더를 지정합니다. 초기화된 중앙 저장소를 연결하려면 `jalknowledge link ../Wiki`를 실행합니다. 사용자별 중앙 경로 등록은 같은 중앙을 사용하는 모든 프로젝트에 적용됩니다.
+
+Run을 실행하면 에이전트가 작업 범위 안에서 먼저 검색하고 관련 사례를 검증에 반영합니다. 완료 시 재사용할 경험을 프로젝트에 기록하고 Archive에서 중복과 반례를 검토합니다. 중앙 편집 권한이 있는 경우에만 공통 원칙을 갱신합니다. 검색 도구가 없으면 허용된 Markdown과 Git 이력을 직접 확인합니다.
 
 ## 스킬 하나만 사용하기
 

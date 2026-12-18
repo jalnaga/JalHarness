@@ -1,5 +1,10 @@
 # JalHarness 변경 이력
 
+## v0.7.1
+
+- Setup과 Doctor에서 JalKnowledge 경로와 검색 가능 여부를 확인합니다.
+- Run이 작업 전에 JalSearch로 관련 지식을 찾고 완료 시 검증한 사례를 기록합니다. Archive는 같은 관찰을 중복 집계하지 않고 중앙 원칙의 적용 범위와 예외를 검토합니다.
+
 ## v0.7.0
 
 - Codex와 Claude Code에서 Setup, Doctor, Run, Archive를 플러그인으로 설치하거나 필요한 스킬 하나만 프로젝트에 배치할 수 있습니다. [설치와 시작](README.md)
