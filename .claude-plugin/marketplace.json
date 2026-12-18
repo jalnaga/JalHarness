@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "jal-harness",
-  "description": "JalHarness plugins for shared AI-agent workspaces.",
+  "description": "JalHarness workflow skills for Claude Code.",
   "owner": {
     "name": "jalnaga",
     "url": "https://github.com/jalnaga"
@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "jal-harness",
-      "description": "Initialize, diagnose, and update a lightweight AGENTS.md-based multi-repository workspace.",
+      "description": "Set up and diagnose projects, run goals, and archive verified work.",
       "source": "./plugins/jal-harness",
       "category": "productivity"
     }

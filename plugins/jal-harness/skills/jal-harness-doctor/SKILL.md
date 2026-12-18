@@ -1,23 +1,18 @@
 ---
 name: jal-harness-doctor
-description: Diagnose a JalHarness central or project repository without changes. Use when the user asks to check its role, connection, guidance snapshot, version, registered projects, or goal review environment.
+description: JalHarness 프로젝트의 준비 상태, 검증이 막힌 이유나 아카이빙 후 남은 자원을 변경 없이 진단할 때 사용합니다.
 ---
 
-# JalHarness Doctor
+# 읽기 전용 진단
 
-1. Resolve the directory containing this `SKILL.md`; the plugin root is two directories above it.
-2. Use the user-provided central or project directory, or the current working directory when none is provided.
-3. Run `<plugin-root>/scripts/doctor.sh <directory>`. If the user asks to check every project in a central repository, add `--registered`.
-4. Report the result for each requested repository, including whether a project uses current central guidance or a stale verified snapshot, its `central_remote`, cache path and ahead/behind status. For a central repository, report OKF bundle conformance failures (missing `type`, frontmatter on non-root `index.md`, stale generated index, leftover `reference-map.json`) and warnings. Missing JalHarness line-ending rules in the root `.gitattributes` are a warning, not a failure; suggest a reviewed `update-project.py` run. A central `.gitignore` without the exact `/repos/` line fails; a missing `repos/` is normal in a clone or home-cache copy (it is ignored by Git) and is reported as `[INFO]`, not created.
+요청과 실제 경로를 확인하고, 프로젝트 설정·설치된 기능·Git 상태·호스트 작업 공간이나 세션 중 진단에 필요한 것만 조회합니다. 상태를 바꾸지 않는 방식으로 도구 버전과 경로, 설정이 가리키는 준비 조건과 접근 가능 여부를 확인합니다. 환경 준비, 설정 보정, fetch, 작업 공간 생성과 정리는 별도 작업으로 둡니다. 테스트가 파일이나 외부 상태를 바꿀 수 있다면 준비 여부 확인까지만 하고 실제 실행을 미검증으로 표시합니다.
 
-Doctor never clones a remote central or fetches; ahead/behind uses the local tracking refs only.
+| 진단할 증상 | 조회할 근거 |
+| --- | --- |
+| 스킬·환경이 준비되지 않습니다. | 실제 작업 경로, 호스트의 발견 범위, 기존 프로젝트 선언·잠금 정보와 사용 가능한 도구. 누락, 접근 거부, 확인할 수 없는 조건을 구분합니다. |
+| 작업·아카이빙을 재개할 수 없습니다. | 호스트의 배정과 실제 Git refs·HEAD·dirty 상태, 기존 인수 자료의 검증 버전·실행 조건과 마지막 실패 지점. 기록과 현재 상태의 차이를 표시합니다. |
+| 임시 자료나 작업 공간이 남았습니다. | 해당 목표의 기존 게시판과 첨부 경로, 승인 범위, Git의 미커밋·미통합 변경, 호스트의 사용 중 세션과 영구 위치의 재열람 가능 여부. 소유권을 확인할 수 없으면 그 상태를 표시합니다. |
 
-Keep this workflow read-only. Do not repair, initialize, update, commit, or install anything unless the user separately requests that action.
+게시판 DB는 존재를 먼저 확인하고 쓰기가 차단된 조회 방식으로 엽니다. 도구가 파일을 만들거나 잠금 관리 파일을 쓰는 방식뿐이면 DB 열람을 보류합니다. DB나 첨부 경로가 없거나 열리지 않을 때는 알려진 호스트 인계 위치와 실제 Git 상태까지 확인합니다. 경과 시간만으로 정리 가능 여부를 판단하지 않습니다. 접근 제한이 있는 자료는 제목·내용·경로를 진단 결과에 노출하지 않습니다.
 
-For candidate lifecycle diagnosis, `project-workflow.py submission-status <project>` reads local records without writes or network. Report submission, review, promotion, formal reflection and project application independently; unknown is not success. Do not add `--refresh` to a read-only diagnosis. An explicitly requested remote status refresh updates only submission records and never syncs central guidance or refreshes snapshots. Coordinator startup uses the nonblocking status check once at the base checkout; workers do not repeat it.
-
-If the user asks to check a central knowledge curation change, `project-workflow.py knowledge-check <central> --base <default-branch>` is the read-only integrity precheck (no fetch or `gh`). Report its `CHECK_SHA256`, failures and warnings as document/data integrity only, never as fact verification or product test results.
-
-For a goal review environment diagnosis, send `{"commands":[["C:/path/to/venv/Scripts/python.exe","-m","pytest","--collect-only","-q"]]}` as UTF-8 JSON on stdin to `goal-workflow.py <project> review.doctor`. Use the exact planned argv. The check uses the current commit in a disposable local clone and runs in the review sandbox with disposable temp, profile and Documents directories. Report the interpreter, venv configuration, direct launch of the Python interpreter under `pyvenv.cfg`'s `home`, and sandbox reads and observed ACL inheritance for pytest and `site-packages` `.pth` files. For non-Python commands on Windows, report the startup outcome separately from verification on the result commit.
-
-Distinguish access denial, sandbox write denial, sandbox launch failure, sandbox unavailability and ordinary test failures. For an ACL denial, show the reported path, group and minimum RX with the inspection, grant and reversal commands. Use the file-level commands when the denial is confined to a file. ACL changes require the user's own action. After resolving the issue, resume with the original goal ID and request. A pending alternative-verification decision is available only after sandbox unavailability at a result commit. The current lead may resolve it with `goal.decide` using body JSON `{"approve":true,"head_sha":"<exact SHA>","command":["<executable>","<arg>"]}` and `evidence_ref`, then resume the same goal to execute the pinned command in the disposable checkout.
+지금 쓸 수 있는 범위, 막힌 정확한 조건과 필요한 선행 조치, 남은 자원과 보존 사유, 확인할 수 없던 항목을 증거와 함께 보고합니다.

@@ -1,7 +1,7 @@
 {
   "name": "jal-harness",
-  "version": "0.6.14+codex.20261212030941",
-  "description": "Connect native agent collaboration and acceptance testing with shared project knowledge.",
+  "version": "0.7.0",
+  "description": "Four independent skills for project setup, read-only diagnostics, goal execution, and archiving.",
   "author": {
     "name": "jalnaga",
     "url": "https://github.com/jalnaga"
@@ -10,7 +10,6 @@
   "repository": "https://github.com/jalnaga/JalHarness",
   "license": "MIT",
   "keywords": [
-    "agents-md",
     "codex",
     "claude-code",
     "workflow",
@@ -19,8 +18,8 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "JalHarness",
-    "shortDescription": "Connect project repositories to shared guidance",
-    "longDescription": "Connect independent projects to shared knowledge, use native plans and tester-first acceptance verification, and safely update managed guidance.",
+    "shortDescription": "Set up, run, diagnose, and archive project work",
+    "longDescription": "Four independent skills for project setup, read-only diagnostics, goal execution, and archiving.",
     "developerName": "jalnaga",
     "category": "Productivity",
     "capabilities": [
@@ -29,10 +28,10 @@
     ],
     "websiteURL": "https://github.com/jalnaga/JalHarness",
     "defaultPrompt": [
-      "Initialize this folder as a JalHarness central repository.",
-      "Initialize a project linked to this JalHarness central repository.",
-      "Check this JalHarness central repository and its projects.",
-      "Update this JalHarness repository safely."
+      "Prepare this project for work and preserve its existing settings.",
+      "Diagnose the current project and its workspaces without changing them.",
+      "Coordinate this goal and prepare a verified candidate.",
+      "Archive the verified candidate and preserve its evidence."
     ]
   }
 }

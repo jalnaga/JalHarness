@@ -1,16 +1,16 @@
 # JalHarness
 
-JalHarness는 Codex와 Claude Code에서 독립 Git 프로젝트를 만들고 작업을 실행·검증하는 플러그인입니다. 프로젝트 안에서 지식을 관리하거나, 여러 프로젝트에서 쓸 지침을 중앙 저장소에 모을 수 있습니다.
+JalHarness 0.7.0은 Codex와 Claude Code에서 프로젝트 준비, 읽기 전용 진단, 목표 실행, 아카이빙을 돕는 네 개의 독립 스킬을 제공합니다. 스킬은 호스트의 작업 공간·세션 기능, Git과 프로젝트의 기존 실행 방법을 사용합니다.
 
-[Releases](https://github.com/jalnaga/JalHarness/releases) · [변경 이력](CHANGELOG.md)
+[릴리스](https://github.com/jalnaga/JalHarness/releases) · [변경 이력](CHANGELOG.md)
 
 ## 설치
 
-사용 중인 호스트 하나를 선택하세요. AI에게 맡기려면 다음처럼 요청하세요.
+사용 중인 호스트 하나를 선택하세요. AI에게 맡기려면 이렇게 요청할 수 있습니다.
 
 > https://github.com/jalnaga/JalHarness 의 JalHarness를 지금 사용하는 호스트에 설치하고, 공개 마켓 출처와 활성 상태를 확인해 주세요.
 
-AI는 사용자가 설치를 요청한 경우에만 아래 절차를 실행합니다. 호스트가 불분명하면 Codex와 Claude Code 중 어느 쪽인지 먼저 확인하세요.
+AI는 사용자가 설치를 요청했을 때 아래 절차를 실행합니다. 호스트가 불분명하면 Codex와 Claude Code 중 어느 쪽인지 확인합니다.
 
 ### Codex
 
@@ -18,19 +18,19 @@ AI는 사용자가 설치를 요청한 경우에만 아래 절차를 실행합�
 codex plugin marketplace list --json
 ```
 
-`jal-harness` 마켓이 없을 때만 추가하세요.
+`jal-harness` 마켓이 없을 때 추가하세요.
 
 ```sh
 codex plugin marketplace add jalnaga/JalHarness
 ```
 
-기존 마켓이면 `marketplaceSource.source`가 공개 저장소를 가리키는지 확인하세요. 다르거나 확인할 수 없으면 기존 설정을 유지하고 사용자에게 출처 선택을 요청하세요. 공개 마켓을 확인한 뒤 설치 상태를 조회하세요.
+마켓 목록에서 `jal-harness` 항목의 `root`를 확인하세요. 해당 경로가 Git checkout이면 `git -C "<root>" remote get-url origin`으로 공개 저장소 `jalnaga/JalHarness`에서 왔는지 확인하세요. 아래 플러그인 목록에 `marketplaceSource.source`가 있으면 출처를 함께 대조할 수 있습니다. 출처가 다르거나 확인할 수 없으면 기존 설정을 보존하고 사용자에게 사용할 출처를 확인하세요. 공개 마켓을 확인한 뒤 설치 상태를 조회하세요.
 
 ```sh
 codex plugin list --marketplace jal-harness --json
 ```
 
-`.installed[]`에서 `pluginId`가 `jal-harness@jal-harness`이고 `installed`, `enabled`가 모두 `true`이면 설치가 끝났습니다. 미설치 상태에서만 아래 두 줄을 실행하세요.
+`.installed[]`에 `pluginId`가 `jal-harness@jal-harness`이며 `installed`와 `enabled`가 모두 `true`인 항목이 있으면 설치를 반복할 필요가 없습니다. 미설치일 때 다음 명령을 실행하세요.
 
 ```sh
 codex plugin add jal-harness@jal-harness
@@ -43,32 +43,53 @@ codex plugin list --marketplace jal-harness --json
 claude plugin marketplace list --json
 ```
 
-`jal-harness` 마켓이 없을 때만 추가하세요.
+`jal-harness` 마켓이 없을 때 추가하세요.
 
 ```sh
 claude plugin marketplace add jalnaga/JalHarness
 ```
 
-기존 마켓이면 출처가 `jalnaga/JalHarness`인지 확인하세요. 다르거나 확인할 수 없으면 기존 설정을 유지하고 사용자에게 출처 선택을 요청하세요. 공개 마켓을 확인한 뒤 설치 상태를 조회하세요.
+기존 마켓의 출처가 `jalnaga/JalHarness`인지 확인하세요. 출처가 다르거나 확인할 수 없으면 기존 설정을 보존하고 사용자에게 사용할 출처를 확인하세요. 공개 마켓을 확인한 뒤 설치 상태를 조회하세요.
 
 ```sh
 claude plugin list --json
 ```
 
-`id`가 `jal-harness@jal-harness`이고 `enabled`가 `true`이면 설치가 끝났습니다. 해당 항목이 없을 때만 아래 두 줄을 실행하세요.
+`id`가 `jal-harness@jal-harness`이며 `enabled`가 `true`인 항목이 있으면 설치를 반복할 필요가 없습니다. 설치 항목이 없을 때 다음 명령을 실행하세요.
 
 ```sh
 claude plugin install jal-harness@jal-harness
 claude plugin list --json
 ```
 
-어느 호스트든 이미 설치되어 있고 비활성 상태라면 사용자에게 활성화 여부를 확인하세요. 설치 또는 업데이트 후 호스트를 재시작하고 새 세션을 시작하세요. 이미 초기화된 JalHarness 프로젝트에서 상태를 확인하려면 Codex는 `$jal-harness-doctor`, Claude Code는 `/jal-harness:jal-harness-doctor`로 현재 저장소를 읽기 전용 진단하세요. 프로젝트 초기화는 새 프로젝트를 만들 때 별도로 요청하세요.
+어느 호스트든 설치된 플러그인이 비활성 상태라면 사용자에게 활성화 여부를 확인하세요. 이전 버전에서 전환하려면 대상 플러그인과 버전을 확인하고 사용자가 선택한 호스트의 플러그인 업데이트 절차를 따르세요. 설치나 업데이트 후에는 호스트를 다시 시작하고 새 세션에서 스킬 목록을 확인하세요.
+
+플러그인 설치와 업데이트는 기존 저장소의 설정·자산·작업 기록을 자동으로 변경하지 않습니다. 별도의 프로젝트 준비가 필요하면 대상 경로와 범위를 지정하고 Setup을 요청하세요. 현재 설치와 프로젝트 상태는 Doctor로 읽기 전용 확인할 수 있습니다.
 
 ## 시작하기
 
-- 새 프로젝트를 만들려면 Codex에서 `$jal-harness-init`, Claude Code에서 `/jal-harness:jal-harness-init`을 호출하고 프로젝트 경로와 지식을 관리할 위치를 알려 주세요.
-- 프로젝트에서 작업을 맡기려면 `$jal-harness-run` 또는 `/jal-harness:jal-harness-run`과 함께 결과물을 설명하세요. 예를 들어 “등록 목록과 실제 파일을 대조해 차이를 표로 정리해 주세요”라고 요청할 수 있습니다.
+| 요청 | 스킬 |
+| --- | --- |
+| “이 프로젝트에서 작업할 수 있도록 준비하고 기존 설정을 유지해 주세요.” | [jal-harness-setup](plugins/jal-harness/skills/jal-harness-setup/SKILL.md) |
+| “설정이나 작업 파일을 바꾸지 말고 준비 상태와 막힌 조건을 확인해 주세요.” | [jal-harness-doctor](plugins/jal-harness/skills/jal-harness-doctor/SKILL.md) |
+| “두 결과를 각각 준비하고 함께 검증해 주세요.” | [jal-harness-run](plugins/jal-harness/skills/jal-harness-run/SKILL.md) |
+| “검증한 후보와 근거를 아카이빙하고 기본 브랜치 반영은 보류해 주세요.” | [jal-harness-archive](plugins/jal-harness/skills/jal-harness-archive/SKILL.md) |
+
+Codex에서는 입력창에 `$`를 입력해 스킬 목록에서 `jal-harness:jal-harness-<role>`을 찾으세요. Claude Code에서는 `/jal-harness:jal-harness-<role>`로 호출하세요. `<role>`은 표의 `setup`, `doctor`, `run`, `archive` 중 하나입니다.
+
+Run은 사용자가 확인한 작업 범위 안에서 후보와 검증 근거를 준비합니다. Archive는 기존 공유 정책에 맞게 근거를 보존하며 기본 브랜치 병합과 원격 푸시는 후보와 실제 대상을 각각 확인한 뒤 진행합니다. 배정·권한·승인·정리는 호스트가 제공하는 실제 기능으로 확인합니다.
+
+## 스킬 하나만 사용하기
+
+[플러그인의 스킬 디렉터리](plugins/jal-harness/skills)에서 원하는 스킬 폴더 하나를 통째로 복사하세요. 대상에 같은 이름의 폴더가 있으면 먼저 내용을 확인하고 기존 설치를 보존하세요.
+
+| 호스트 | 프로젝트 안의 배치 경로 | 새 세션에서 호출 |
+| --- | --- | --- |
+| Codex | `.agents/skills/jal-harness-<role>/SKILL.md` | `$jal-harness-<role>` |
+| Claude Code | `.claude/skills/jal-harness-<role>/SKILL.md` | `/jal-harness-<role>` |
+
+[합성 입력과 독립 인수 절차](docs/acceptance/README.md)로 각 스킬을 별도 임시 프로젝트에서 시험할 수 있습니다.
 
 ## 라이선스
 
-JalHarness는 [MIT 라이선스](LICENSE)에 따라 상업적 이용이 가능합니다. 소프트웨어의 전체 또는 상당 부분을 복제·재배포하거나 수정본을 공유할 때는 원저작자와 원본 저장소를 명시한 저작권 고지 `Copyright (c) 2026 jalnaga (https://github.com/jalnaga/JalHarness)`와 MIT 허가 고지를 함께 유지해 주세요.
+JalHarness는 [MIT 라이선스](LICENSE)에 따라 상업적으로 이용할 수 있습니다. 소프트웨어의 전체 또는 상당 부분을 복제·재배포하거나 수정본을 공유할 때 저작권 고지 `Copyright (c) 2026 jalnaga (https://github.com/jalnaga/JalHarness)`와 MIT 허가 고지를 함께 유지해 주세요.
